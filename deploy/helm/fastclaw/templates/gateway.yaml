@@ -1,3 +1,7 @@
+{{- $effectiveGatewayReplicas := int .Values.gateway.replicas -}}
+{{- if .Values.autoscaling.enabled -}}
+{{- $effectiveGatewayReplicas = max $effectiveGatewayReplicas (int .Values.autoscaling.minReplicas) (int .Values.autoscaling.maxReplicas) -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,8 +11,14 @@ metadata:
 spec:
   replicas: {{ .Values.gateway.replicas }}
   strategy:
+    {{- if eq $effectiveGatewayReplicas 1 }}
+    # Recreate deliberately avoids a rolling-upgrade overlap window where
+    # two process-local Agent gates would both accept Team work.
+    type: Recreate
+    {{- else }}
     type: RollingUpdate
     rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+    {{- end }}
   selector:
     matchLabels:
       app: {{ include "fastclaw.fullname" . }}-gateway
@@ -34,6 +44,12 @@ spec:
         env:
         - name: FASTCLAW_HOME
           value: "/data/.fastclaw"
+        # Lightweight AgentTeams intentionally fails closed whenever this
+        # deployment may run more than one gateway replica. Its Agent turn
+        # gates are process-local; use a single replica until distributed
+        # Agent leases are implemented.
+        - name: FASTCLAW_GATEWAY_REPLICAS
+          value: {{ $effectiveGatewayReplicas | quote }}
         - name: FASTCLAW_STORAGE_DSN
           valueFrom:
             secretKeyRef:

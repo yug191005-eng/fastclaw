@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/codeany-ai/open-agent-sdk-go/costtracker"
@@ -132,6 +133,13 @@ type Agent struct {
 	// ordinary agents, which then never see those tools and keep their
 	// per-chat file isolation. See SetProjectRuntime.
 	projectRuntime *coderuntime.Manager
+
+	// turnGate serializes every entry point (Web, API, IM, cron and
+	// AgentTeam) for this Agent. Registry/session/sandbox routing fields are
+	// rebound per turn, so allowing two turns to mutate them concurrently
+	// could cross session or caller permission boundaries.
+	turnGateOnce sync.Once
+	turnGate     chan struct{}
 }
 
 // SetSandboxPool wires the per-(agent,session) executor pool. Called by
@@ -1822,8 +1830,32 @@ func llmRetry(ctx context.Context, label string, fn func(context.Context) (*prov
 	return nil, lastErr
 }
 
+// acquireTurn enters the Agent-wide execution gate. Every inbound path must
+// pass through this gate to protect shared Registry routing state across
+// Web/API/IM/cron/Team traffic. Waiting honors caller cancellation.
+func (a *Agent) acquireTurn(ctx context.Context) bool {
+	a.turnGateOnce.Do(func() { a.turnGate = make(chan struct{}, 1) })
+	select {
+	case a.turnGate <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (a *Agent) releaseTurn() {
+	<-a.turnGate
+}
+
 // HandleMessage processes an inbound message through the ReAct loop.
 func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) string {
+	if !a.acquireTurn(ctx) {
+		errText := "request cancelled while waiting for this Agent's active turn"
+		emitEvent(ctx, ChatEvent{Type: "error", Data: map[string]any{"message": errText}})
+		emitEvent(ctx, ChatEvent{Type: "done"})
+		return errText
+	}
+	defer a.releaseTurn()
 	// Check for slash commands first. Empty reply means "handled but
 	// intentionally silent" — /goal foo and /goal resume both fall
 	// through to a streaming continuation that IS the response, so
@@ -2285,6 +2317,12 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 			totalToolCalls++
 			tc := resp.ToolCalls[idx]
 			resultContent, meta := extractToolMeta(r.result)
+			if r.err != nil {
+				if meta == nil {
+					meta = map[string]any{}
+				}
+				meta["error"] = true
+			}
 
 			// Hook: AfterToolCall
 			a.hooks.Run(ctx, &HookContext{
@@ -2635,7 +2673,39 @@ func (a *Agent) runPostTurn(ctx context.Context, msg bus.InboundMessage, message
 // HandleMessageStream processes a message through the ReAct loop and returns
 // a StreamReader for the final response. Tool call iterations use non-streaming Chat;
 // the final text response uses ChatStream for true SSE streaming.
+// HandleMessageStream serializes this Agent for the full lifetime of the
+// returned stream. Releasing when the method returns would be too early: the
+// provider and persistence goroutines continue mutating session state until
+// the caller reaches EOF.
 func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage) *provider.StreamReader {
+	if !a.acquireTurn(ctx) {
+		return a.stringStream("request cancelled while waiting for this Agent's active turn")
+	}
+	inner := a.handleMessageStreamUnlocked(ctx, msg)
+	outCh := make(chan provider.StreamChunk, 64)
+	out := provider.NewStreamReader(outCh)
+	go func() {
+		defer a.releaseTurn()
+		defer close(outCh)
+		for {
+			chunk, ok := inner.Next()
+			if !ok {
+				out.SetErr(inner.Err())
+				return
+			}
+			select {
+			case outCh <- chunk:
+			case <-ctx.Done():
+				out.SetErr(ctx.Err())
+				return
+			}
+		}
+	}()
+	return out
+}
+
+// handleMessageStreamUnlocked processes one already-gated streaming turn.
+func (a *Agent) handleMessageStreamUnlocked(ctx context.Context, msg bus.InboundMessage) *provider.StreamReader {
 	// Reuse setup logic from HandleMessage. Empty reply is "handled
 	// but silent" — see the HandleMessage twin. Still emit a Done
 	// chunk so callers waiting on the stream don't hang.
@@ -2897,6 +2967,12 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 		for idx, r := range results {
 			tc := resp.ToolCalls[idx]
 			resultContent, meta := extractToolMeta(r.result)
+			if r.err != nil {
+				if meta == nil {
+					meta = map[string]any{}
+				}
+				meta["error"] = true
+			}
 			a.hooks.Run(ctx, &HookContext{AgentName: a.name, Point: AfterToolCall, ToolName: r.toolName, ToolResult: resultContent, Error: r.err, Channel: msg.Channel, AccountID: msg.AccountID, ChatID: msg.ChatID, UserID: a.ownerUserID, GoalSessionKey: a.registry.GoalSessionKey(), IsPlanMode: isPlanMode(msg.Params), Source: msg.Source})
 
 			if r.err != nil {

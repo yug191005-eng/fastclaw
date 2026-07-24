@@ -10,67 +10,178 @@ import (
 	"time"
 
 	"github.com/fastclaw-ai/fastclaw/internal/agent"
+	"github.com/fastclaw-ai/fastclaw/internal/teamctx"
 )
 
 type teamChatRequest struct {
-	TeamID      string              `json:"teamId"`
-	SessionID   string              `json:"sessionId"`
+	// Legacy fields are accepted only by /api/chat/team/stream. The native
+	// Team Room route derives its Team, members and session server-side.
+	TeamID      string              `json:"teamId,omitempty"`
+	SessionID   string              `json:"sessionId,omitempty"`
 	Message     string              `json:"message"`
 	ImageURLs   []string            `json:"imageUrls,omitempty"`
 	Images      []string            `json:"images,omitempty"`
 	Attachments []attachmentRequest `json:"attachments,omitempty"`
-	Members     []teamChatMember    `json:"members"`
+	Members     []teamChatMember    `json:"members,omitempty"`
 	Params      map[string]any      `json:"params,omitempty"`
 }
 
 type teamChatMember struct {
 	AgentID   string `json:"agentId"`
-	SessionID string `json:"sessionId"`
+	SessionID string `json:"sessionId,omitempty"`
 }
 
+// handleTeamChatStream preserves the pre-AgentTeam ad-hoc multi-Agent API.
+// It remains deprecated: members are still client-selected, but every member
+// is now required to be owned by the authenticated user and type=agent keys
+// are rejected. New clients should use /api/teams/{id}/room/stream.
 func (s *Server) handleTeamChatStream(w http.ResponseWriter, r *http.Request) {
+	uid, ok := s.requireTeamUser(w, r, true)
+	if !ok {
+		return
+	}
 	var req teamChatRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "invalid request: " + err.Error()})
+		return
+	}
+	if teamMessageStartsSlashCommand(req.Message) {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "slash commands and queued continuations are not supported in Team streams"})
 		return
 	}
 	if strings.TrimSpace(req.TeamID) == "" || len(req.Members) == 0 {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "teamId and members required"})
 		return
 	}
+	members := s.resolveLegacyTeamMembers(r, uid, req)
+	if len(members) == 0 {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"error": "no accessible team agents"})
+		return
+	}
+	selected := selectLegacyTeamMembers(req.Message, members)
+	if !s.tryAcquireTeamRun(uid, "legacy:"+req.TeamID) {
+		jsonResponse(w, http.StatusConflict, map[string]any{"error": "this legacy team already has an active run", "code": "team_run_active"})
+		return
+	}
+	defer s.releaseTeamRun(uid, "legacy:"+req.TeamID)
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": "streaming unsupported"})
 		return
 	}
-	uid := s.effectiveUserID(r)
-	if uid == "" {
-		jsonResponse(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
-		return
-	}
-
-	members := s.resolveTeamMembers(r, req)
-	if len(members) == 0 {
-		jsonResponse(w, http.StatusNotFound, map[string]any{"error": "no accessible team agents"})
-		return
-	}
-	selected := s.selectTeamMembers(req.Message, members)
-	if len(selected) == 0 {
-		jsonResponse(w, http.StatusNotFound, map[string]any{"error": "no routed team agents"})
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	flusher.Flush()
-
+	setTeamSSEHeaders(w, flusher)
 	for _, member := range selected {
 		if !s.runTeamAgentTurn(w, flusher, r, uid, req, member) {
 			return
 		}
 	}
+	writeTeamDone(w, flusher)
+}
+
+func (s *Server) handleTeamRoomStream(w http.ResponseWriter, r *http.Request) {
+	var req teamChatRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "invalid request: " + err.Error()})
+		return
+	}
+	s.streamTeamRoom(w, r, strings.TrimSpace(r.PathValue("id")), req)
+}
+
+func (s *Server) streamTeamRoom(w http.ResponseWriter, r *http.Request, teamID string, req teamChatRequest) {
+	uid, ok := s.requireTeamUser(w, r, true)
+	if !ok {
+		return
+	}
+	if teamID == "" {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "team id is required"})
+		return
+	}
+	if teamMessageStartsSlashCommand(req.Message) {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "slash commands and queued continuations are not supported in Team Rooms"})
+		return
+	}
+	if strings.TrimSpace(req.Message) == "" && len(req.Attachments) == 0 && len(req.ImageURLs) == 0 && len(req.Images) == 0 {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "message or attachment required"})
+		return
+	}
+	team, found, err := s.loadOwnedTeam(r.Context(), uid, teamID)
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if !found {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"error": "team not found"})
+		return
+	}
+	view, err := s.buildTeamView(r.Context(), uid, teamID, team)
+	if err != nil {
+		jsonResponse(w, http.StatusConflict, map[string]any{"error": err.Error()})
+		return
+	}
+	manager := s.resolveAgent(r, view.ManagerAgentID)
+	if manager == nil {
+		jsonResponse(w, http.StatusConflict, map[string]any{"error": "team Manager is not available"})
+		return
+	}
+	if !s.tryAcquireTeamRun(uid, teamID) {
+		jsonResponse(w, http.StatusConflict, map[string]any{
+			"error": "this Team Room already has an active run",
+			"code":  "team_run_active",
+		})
+		return
+	}
+	defer s.releaseTeamRun(uid, teamID)
+
+	workers := make([]map[string]string, 0, len(view.Workers))
+	workerSet := make(map[string]struct{}, len(view.Workers))
+	for _, worker := range view.Workers {
+		workers = append(workers, map[string]string{"agentId": worker.ID, "name": worker.Name})
+		workerSet[worker.ID] = struct{}{}
+	}
+	params := make(map[string]any, len(req.Params)+1)
+	for key, value := range req.Params {
+		params[key] = value
+	}
+	params["agentTeam"] = map[string]any{
+		"teamId": teamID, "teamName": view.Name, "role": "manager",
+		"workers":        workers,
+		"instructions":   "Act as the Team Manager. Analyze the request, delegate substantive specialized work to one or more listed Workers with spawn_subagent, then synthesize their results. Never invent Agent IDs and never ask Workers to delegate further.",
+		"maxDelegations": view.MaxDelegations,
+	}
+	req.Params = params
+
+	scope := &teamctx.Scope{
+		UserID: uid, TeamID: teamID, RoomID: defaultTeamRoomID,
+		ManagerAgentID: view.ManagerAgentID, WorkerAgentIDs: workerSet,
+		MaxDelegations: view.MaxDelegations,
+	}
+	r = r.WithContext(teamctx.WithScope(r.Context(), scope))
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": "streaming unsupported"})
+		return
+	}
+	setTeamSSEHeaders(w, flusher)
+	member := resolvedTeamMember{
+		AgentID: view.ManagerAgentID, SessionID: teamRoomSessionID(teamID),
+		Handle: manager, Name: view.Manager.Name,
+	}
+	if !s.runTeamAgentTurn(w, flusher, r, uid, req, member) {
+		return
+	}
+	writeTeamDone(w, flusher)
+}
+
+func setTeamSSEHeaders(w http.ResponseWriter, flusher http.Flusher) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	flusher.Flush()
+}
+
+func writeTeamDone(w http.ResponseWriter, flusher http.Flusher) {
 	fmt.Fprintf(w, "data: %s\n\n", `{"type":"done"}`)
 	flusher.Flush()
 }
@@ -82,30 +193,116 @@ type resolvedTeamMember struct {
 	Name      string
 }
 
-func (s *Server) resolveTeamMembers(r *http.Request, req teamChatRequest) []resolvedTeamMember {
+func (s *Server) runTeamAgentTurn(w http.ResponseWriter, flusher http.Flusher, r *http.Request, uid string, req teamChatRequest, member resolvedTeamMember) bool {
+	chatReq := chatRequest{
+		AgentID: member.AgentID, SessionID: member.SessionID, Message: req.Message,
+		Images: req.Images, ImageURLs: req.ImageURLs, Attachments: req.Attachments, Params: req.Params,
+	}
+	atts := chatReq.allAttachments()
+	imageURLs := chatReq.inlineImageURLs()
+	msgText := chatReq.Message
+	if !chatReq.preMaterialized() {
+		paths := member.Handle.WriteSessionAttachments(r.Context(), member.SessionID, "", atts)
+		msgText = annotateMessageWithAttachments(chatReq.Message, paths)
+	}
+
+	// The POST connection owns this run. Browser abort/refresh cancels the
+	// Manager and any Workers, making Stop truthful and releasing the room gate.
+	agentCtx, cancel := context.WithTimeout(r.Context(), agentTurnTimeout)
+	defer cancel()
+	events := make(chan agent.ChatEvent, 256)
+	agentCtx = agent.ContextWithStream(agentCtx, events, s.dataStore, s.chatEventHub(), uid, member.AgentID, member.SessionID)
+
+	agentDone := make(chan struct{})
+	go func() {
+		defer close(agentDone)
+		_ = member.Handle.HandleWebChatStream(agentCtx, member.SessionID, "", uid, msgText, imageURLs, req.Params, nil)
+	}()
+
+	keepalive := time.NewTicker(30 * time.Second)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return false
+		case <-agentCtx.Done():
+			if r.Context().Err() == nil {
+				endTeamStreamWithError(w, flusher, member.AgentID, agentCtx.Err().Error())
+			}
+			return false
+		case <-keepalive.C:
+			fmt.Fprintf(w, ": ping\n\n")
+			flusher.Flush()
+		case evt := <-events:
+			if evt.Type == "turn_pending" {
+				endTeamStreamWithError(w, flusher, member.AgentID, "queued continuations are not supported in Team streams")
+				return false
+			}
+			if evt.Type == "done" {
+				return true
+			}
+			forwardTeamEvent(w, flusher, member.AgentID, evt)
+		case <-agentDone:
+			// Every HandleMessage exit emits done. Because the dedicated channel
+			// is lossless, it must be buffered here even if goroutine completion
+			// won the select race. Drain and require the terminal event.
+			for {
+				select {
+				case evt := <-events:
+					if evt.Type == "done" {
+						return true
+					}
+					if evt.Type == "turn_pending" {
+						endTeamStreamWithError(w, flusher, member.AgentID, "queued continuations are not supported in Team streams")
+						return false
+					}
+					forwardTeamEvent(w, flusher, member.AgentID, evt)
+				default:
+					endTeamStreamWithError(w, flusher, member.AgentID, "agent turn ended without a terminal event")
+					return false
+				}
+			}
+		}
+	}
+}
+
+func endTeamStreamWithError(w http.ResponseWriter, flusher http.Flusher, agentID, message string) {
+	forwardTeamEvent(w, flusher, agentID, agent.ChatEvent{Type: "error", Data: map[string]any{"message": message}})
+	writeTeamDone(w, flusher)
+}
+
+func forwardTeamEvent(w http.ResponseWriter, flusher http.Flusher, agentID string, evt agent.ChatEvent) {
+	payload := map[string]any{"type": evt.Type, "agentId": agentID}
+	if evt.Data != nil {
+		payload["data"] = evt.Data
+	}
+	data, _ := json.Marshal(payload)
+	fmt.Fprintf(w, "data: %s\n\n", data)
+	flusher.Flush()
+}
+
+func (s *Server) resolveLegacyTeamMembers(r *http.Request, uid string, req teamChatRequest) []resolvedTeamMember {
 	seen := map[string]bool{}
 	out := make([]resolvedTeamMember, 0, len(req.Members))
-	for _, m := range req.Members {
-		agentID := strings.TrimSpace(m.AgentID)
+	for _, input := range req.Members {
+		agentID := strings.TrimSpace(input.AgentID)
 		if agentID == "" || seen[agentID] {
 			continue
 		}
-		ag := s.resolveAgent(r, agentID)
-		if ag == nil {
+		rec, err := s.dataStore.GetAgent(r.Context(), agentID)
+		if err != nil || rec == nil || rec.UserID != uid {
 			continue
 		}
-		sessionID := strings.TrimSpace(m.SessionID)
+		handle := s.resolveAgent(r, agentID)
+		if handle == nil {
+			continue
+		}
+		sessionID := strings.TrimSpace(input.SessionID)
 		if sessionID == "" {
 			sessionID = teamAgentSessionID(req.SessionID, req.TeamID, agentID)
 		}
-		name := agentID
-		if s.dataStore != nil {
-			if rec, err := s.dataStore.GetAgent(r.Context(), agentID); err == nil && rec != nil && strings.TrimSpace(rec.Name) != "" {
-				name = strings.TrimSpace(rec.Name)
-			}
-		}
 		seen[agentID] = true
-		out = append(out, resolvedTeamMember{AgentID: agentID, SessionID: sessionID, Handle: ag, Name: name})
+		out = append(out, resolvedTeamMember{AgentID: agentID, SessionID: sessionID, Handle: handle, Name: rec.Name})
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -122,148 +319,25 @@ func teamAgentSessionID(baseSessionID, teamID, agentID string) string {
 	return base + "-agent-" + agentID
 }
 
-func (s *Server) selectTeamMembers(message string, members []resolvedTeamMember) []resolvedTeamMember {
+func selectLegacyTeamMembers(message string, members []resolvedTeamMember) []resolvedTeamMember {
 	text := strings.ToLower(strings.TrimSpace(message))
 	if strings.Contains(text, "@all") || strings.Contains(text, "所有人") || strings.Contains(text, "大家") {
 		return members
 	}
 	var mentioned []resolvedTeamMember
-	for _, m := range members {
-		name := strings.ToLower(m.Name)
-		id := strings.ToLower(m.AgentID)
-		if strings.Contains(text, "@"+name) || strings.Contains(text, "@"+id) || strings.Contains(text, name) {
-			mentioned = append(mentioned, m)
+	for _, member := range members {
+		name := strings.ToLower(member.Name)
+		id := strings.ToLower(member.AgentID)
+		if strings.Contains(text, "@"+name) || strings.Contains(text, "@"+id) {
+			mentioned = append(mentioned, member)
 		}
 	}
 	if len(mentioned) > 0 {
 		return mentioned
 	}
-	best := members[0]
-	bestScore := -1
-	for _, m := range members {
-		score := teamRouteScore(text, m)
-		if score > bestScore {
-			bestScore = score
-			best = m
-		}
-	}
-	return []resolvedTeamMember{best}
+	return members[:1]
 }
 
-func teamRouteScore(text string, member resolvedTeamMember) int {
-	score := 0
-	for _, token := range strings.Fields(strings.ToLower(member.Name + " " + member.AgentID)) {
-		token = strings.Trim(token, ".,，。:：;；()（）[]【】")
-		if len([]rune(token)) < 2 {
-			continue
-		}
-		if strings.Contains(text, token) {
-			score += len([]rune(token))
-		}
-	}
-	return score
-}
-
-func (s *Server) runTeamAgentTurn(w http.ResponseWriter, flusher http.Flusher, r *http.Request, uid string, req teamChatRequest, member resolvedTeamMember) bool {
-	chatReq := chatRequest{
-		AgentID:     member.AgentID,
-		SessionID:   member.SessionID,
-		Message:     req.Message,
-		Images:      req.Images,
-		ImageURLs:   req.ImageURLs,
-		Attachments: req.Attachments,
-		Params:      req.Params,
-	}
-	atts := chatReq.allAttachments()
-	imageURLs := chatReq.inlineImageURLs()
-	msgText := chatReq.Message
-	if !chatReq.preMaterialized() {
-		projectID := s.resolveSessionProject(r.Context(), r, member.AgentID, member.SessionID)
-		paths := member.Handle.WriteSessionAttachments(r.Context(), member.SessionID, projectID, atts)
-		msgText = annotateMessageWithAttachments(chatReq.Message, paths)
-	}
-
-	hub := s.chatEventHub()
-	sub, unsubscribe := hub.Subscribe(uid, member.AgentID, member.SessionID)
-	defer unsubscribe()
-
-	agentCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), agentTurnTimeout)
-	defer cancel()
-	agentCtx = agent.ContextWithStream(agentCtx, nil, s.dataStore, hub, uid, member.AgentID, member.SessionID)
-
-	agentDone := make(chan struct{})
-	go func() {
-		defer close(agentDone)
-		_ = member.Handle.HandleWebChatStream(agentCtx, member.SessionID, req.TeamID, uid, msgText, imageURLs, req.Params, nil)
-	}()
-
-	keepalive := time.NewTicker(30 * time.Second)
-	defer keepalive.Stop()
-	clientGone := r.Context().Done()
-	turnPending := false
-	for {
-		select {
-		case <-clientGone:
-			return false
-		case <-agentDone:
-		drain:
-			for {
-				select {
-				case env, ok := <-sub:
-					if !ok {
-						return false
-					}
-					if env.Event.Type == "turn_pending" {
-						turnPending = true
-						continue
-					}
-					if env.Event.Type == "done" {
-						return true
-					}
-					forwardTeamEvent(w, flusher, member.AgentID, env)
-				default:
-					break drain
-				}
-			}
-			if turnPending {
-				agentDone = nil
-				continue
-			}
-			return true
-		case <-agentCtx.Done():
-			return false
-		case <-keepalive.C:
-			fmt.Fprintf(w, ": ping\n\n")
-			flusher.Flush()
-		case env, ok := <-sub:
-			if !ok {
-				return false
-			}
-			if env.Event.Type == "turn_pending" {
-				turnPending = true
-				continue
-			}
-			if env.Event.Type == "done" {
-				return true
-			}
-			forwardTeamEvent(w, flusher, member.AgentID, env)
-		}
-	}
-}
-
-func forwardTeamEvent(w http.ResponseWriter, flusher http.Flusher, agentID string, env agent.EventEnvelope) {
-	payload := map[string]any{
-		"seq":     env.Seq,
-		"type":    env.Event.Type,
-		"agentId": agentID,
-	}
-	if env.Event.Data != nil {
-		payload["data"] = env.Event.Data
-	}
-	data, _ := json.Marshal(payload)
-	if env.Seq >= 0 {
-		fmt.Fprintf(w, "id: %d\n", env.Seq)
-	}
-	fmt.Fprintf(w, "data: %s\n\n", data)
-	flusher.Flush()
+func teamMessageStartsSlashCommand(message string) bool {
+	return strings.HasPrefix(strings.TrimSpace(message), "/")
 }

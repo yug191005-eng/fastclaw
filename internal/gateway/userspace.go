@@ -320,7 +320,7 @@ type UserSpace struct {
 	mu sync.Mutex
 }
 
-// readUserScopeAgentDefaults reads the (user=X, agent='') agents.defaults
+// readUserScopeAgentDefaults reads the (user=X, agent=”) agents.defaults
 // row raw — distinct from assembleConfig, which merges system + user and
 // can't tell apart "user explicitly chose the system value" from "no
 // user-scope row at all". EnsureAgent uses this to detect a chatter's
@@ -792,6 +792,11 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 		}
 	}
 
+	// Team Managers get the cross-Agent spawn_subagent tool. The runtime
+	// dispatcher still requires a trusted Team Room context on every call,
+	// so the same Manager cannot use this capability from an ordinary chat.
+	wireTeamSubagents(cfg, agentMgr, userID)
+
 	// Wire hook plugins onto each agent's HookRegistry. Per-agent
 	// enable comes from the configs row at (scope=agent, agent_id=X,
 	// name=plugins.enabled) — falling back to the plugin manifest's
@@ -1088,7 +1093,7 @@ func (r *userSpaceRegistry) startEvictor(ctx context.Context) {
 // per Account.
 //
 // Pulls rows from three ownership corners this user can route:
-//   - (user_id='', agent_id=Y): the agent's "official" rows for any
+//   - (user_id=”, agent_id=Y): the agent's "official" rows for any
 //     agent Y the user owns (legacy / pre-refactor data)
 //   - (user_id=userID, agent_id=Y) where user owns Y: this user's
 //     bindings on their own agent (the normal post-refactor pattern)

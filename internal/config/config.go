@@ -642,9 +642,69 @@ type ResolvedAgent struct {
 }
 
 type TeamEntry struct {
-	Agents        []string `json:"agents"`
+	// Name and Description are Web Team Room presentation metadata.
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+
+	// ManagerAgentID and WorkerAgentIDs define the Manager→Workers topology
+	// for native AgentTeam rooms. Every ID must belong to the Team owner.
+	ManagerAgentID string   `json:"managerAgentId,omitempty"`
+	WorkerAgentIDs []string `json:"workerAgentIds,omitempty"`
+	MaxDelegations int      `json:"maxDelegations,omitempty"`
+
+	// Legacy IM-group routing fields. They remain readable so existing
+	// teams config keeps working; ManagerID/WorkerIDs below normalize both
+	// representations for the new Team API.
+	Agents        []string `json:"agents,omitempty"`
 	DefaultAgent  string   `json:"defaultAgent,omitempty"`
 	GroupBehavior string   `json:"groupBehavior,omitempty"`
+}
+
+// ManagerID resolves the native manager, falling back to the legacy default
+// agent and then the first legacy member.
+func (t TeamEntry) ManagerID() string {
+	if t.ManagerAgentID != "" {
+		return t.ManagerAgentID
+	}
+	if t.DefaultAgent != "" {
+		return t.DefaultAgent
+	}
+	if len(t.Agents) > 0 {
+		return t.Agents[0]
+	}
+	return ""
+}
+
+// WorkerIDs resolves the native workers or derives them from legacy members.
+func (t TeamEntry) WorkerIDs() []string {
+	if len(t.WorkerAgentIDs) > 0 {
+		return append([]string(nil), t.WorkerAgentIDs...)
+	}
+	manager := t.ManagerID()
+	out := make([]string, 0, len(t.Agents))
+	for _, id := range t.Agents {
+		if id != "" && id != manager {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// MemberIDs returns the manager followed by workers without duplicates.
+func (t TeamEntry) MemberIDs() []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(t.WorkerIDs())+1)
+	if manager := t.ManagerID(); manager != "" {
+		seen[manager] = true
+		out = append(out, manager)
+	}
+	for _, id := range t.WorkerIDs() {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 type TeamConfig struct {

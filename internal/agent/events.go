@@ -90,3 +90,11 @@ func emitEvent(ctx context.Context, evt ChatEvent) {
 	case <-ctx.Done():
 	}
 }
+
+// EmitExternalEvent lets a trusted runtime adapter (for example the
+// AgentTeam worker dispatcher) publish a narrow lifecycle event onto the
+// current parent turn. Tool/model code still cannot choose the persistence
+// coordinates: those remain sealed inside ContextWithStream.
+func EmitExternalEvent(ctx context.Context, evt ChatEvent) {
+	emitEvent(ctx, evt)
+}

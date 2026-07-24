@@ -71,3 +71,7 @@ env.toml
 web/node_modules/
 web/pnpm-lock.yaml
 fastclaw-patched
+
+# Local credential exports
+/FASTCLAW_ADMIN_CREDENTIALS.txt
+*_CREDENTIALS.txt

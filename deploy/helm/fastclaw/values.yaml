@@ -19,6 +19,12 @@ image:
 timezone: "Asia/Shanghai"
 
 ## Gateway
+##
+## Lightweight AgentTeams currently uses process-local Agent turn gates and
+## is available only when the effective gateway replica count is exactly 1.
+## With the scalable defaults below its APIs return 503 rather than weakening
+## session isolation. For a single-replica Team deployment set replicas: 1 and
+## autoscaling.enabled: false.
 gateway:
   replicas: 2
   port: 18953

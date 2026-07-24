@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fastclaw-ai/fastclaw/internal/agent"
@@ -93,6 +94,14 @@ type Server struct {
 	// sandbox-backed runtime, in which case the /runtime endpoints return
 	// 503 instead of nil-panicking. Set via SetRuntimeManager at boot.
 	runtimeMgr *runtime.Manager
+
+	// Team configuration is currently persisted as one owner-scoped JSON
+	// setting. Serialize local read-modify-write operations so concurrent UI
+	// requests cannot overwrite sibling Teams. Multi-pod deployments should
+	// move this to row-per-Team storage before enabling shared writes.
+	teamsConfigMu  sync.Mutex
+	teamRunsMu     sync.Mutex
+	activeTeamRuns map[string]struct{}
 }
 
 // SetRuntimeManager wires the project runtime manager. Call once at boot
@@ -265,6 +274,17 @@ func (s *Server) Run(ctx context.Context) error {
 	mux.HandleFunc("POST /api/chat/steer", auth(s.handleChatSteer))
 	mux.HandleFunc("GET /api/chats", auth(s.handleChats))
 	mux.HandleFunc("GET /api/chat/history", auth(s.handleChatHistory))
+
+	// Lightweight AgentTeams: user-owned Manager→Workers topology and a
+	// native Web Team Room. All execution stays in the current FastClaw
+	// runtime; no external controller or Worker containers are involved.
+	mux.HandleFunc("GET /api/teams", auth(s.handleListTeams))
+	mux.HandleFunc("POST /api/teams", auth(s.handleCreateTeam))
+	mux.HandleFunc("GET /api/teams/{id}", auth(s.handleGetTeam))
+	mux.HandleFunc("PUT /api/teams/{id}", auth(s.handleUpdateTeam))
+	mux.HandleFunc("DELETE /api/teams/{id}", auth(s.handleDeleteTeam))
+	mux.HandleFunc("GET /api/teams/{id}/room", auth(s.handleGetTeamRoom))
+	mux.HandleFunc("POST /api/teams/{id}/room/stream", auth(s.handleTeamRoomStream))
 	mux.HandleFunc("GET /api/chat/todo", auth(s.handleChatTodo))
 	mux.HandleFunc("GET /api/chat/sessions", auth(s.handleChatSessions))
 	mux.HandleFunc("PUT /api/chat/sessions/{key}", auth(s.handleRenameSession))
@@ -565,6 +585,31 @@ func (h spaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					http.ServeFileFS(w, r, h.fs, placeholderIndex)
 					return
 				}
+			}
+		}
+	}
+	// Native AgentTeam routes are also statically exported with a single
+	// placeholder id (`/teams/_/room`). Replace the concrete Team id for
+	// direct loads and App Router RSC payloads, mirroring the Agent route
+	// fallback above without treating Teams as agent-scoped navigation.
+	if strings.HasPrefix(fsPath, "teams/") {
+		parts := strings.Split(fsPath, "/")
+		if len(parts) >= 3 && parts[1] != "_" {
+			parts[1] = "_"
+			placeholder := strings.Join(parts, "/")
+			if f, err := h.fs.Open(placeholder); err == nil {
+				stat, statErr := f.Stat()
+				f.Close()
+				if statErr == nil && !stat.IsDir() {
+					http.ServeFileFS(w, r, h.fs, placeholder)
+					return
+				}
+			}
+			placeholderIndex := placeholder + "/index.html"
+			if f, err := h.fs.Open(placeholderIndex); err == nil {
+				f.Close()
+				http.ServeFileFS(w, r, h.fs, placeholderIndex)
+				return
 			}
 		}
 	}

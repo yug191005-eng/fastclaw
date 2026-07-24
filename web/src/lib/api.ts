@@ -1100,6 +1100,9 @@ export interface ToolResultMetadata {
   // The bubble is a plan, not an execution result — UI shows a distinct
   // badge so the user knows to review it and reply with "go" (or edits).
   planMode?: boolean;
+  // True when the tool execution returned an error. Team Room uses this
+  // to preserve Worker failure styling after history reload.
+  error?: boolean;
 }
 
 export interface KnowledgeSource {
@@ -2017,4 +2020,227 @@ export function fileUrl(agentId: string, path: string, download = false): string
   if (download) params.set("download", "1");
   const qs = params.toString();
   return `/api/agents/${agentId}/files/${encoded}${qs ? "?" + qs : ""}`;
+}
+
+// Lightweight AgentTeams ----------------------------------------------------
+
+export interface TeamAgent {
+  id: string;
+  name: string;
+}
+
+export interface AgentTeam {
+  id: string;
+  name: string;
+  description?: string;
+  managerAgentId: string;
+  workerAgentIds: string[];
+  maxDelegations: number;
+  manager: TeamAgent;
+  workers: TeamAgent[];
+  roomId: string;
+  roomSessionId: string;
+}
+
+export interface TeamWriteInput {
+  name: string;
+  description?: string;
+  managerAgentId: string;
+  workerAgentIds: string[];
+  maxDelegations?: number;
+}
+
+export interface TeamRoomSnapshot {
+  team: AgentTeam;
+  history: ChatHistoryMessage[];
+}
+
+export interface TeamRoomEvent extends Omit<ChatStreamEvent, "type" | "data"> {
+  type: ChatStreamEvent["type"]
+    | "team_worker_started"
+    | "team_worker_completed"
+    | "team_worker_failed";
+  agentId?: string;
+  data?: ChatStreamEvent["data"] & {
+    teamId?: string;
+    roomId?: string;
+    agentId?: string;
+    task?: string;
+    content?: string;
+  };
+}
+
+const teamRoomEventTypes = new Set<string>([
+  "content", "content_delta", "tool_call", "tool_result", "steer", "error", "done",
+  "subagent_progress", "team_worker_started", "team_worker_completed", "team_worker_failed",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function requireStringField(data: Record<string, unknown>, field: string, type: string): void {
+  if (typeof data[field] !== "string") {
+    throw new Error(`team stream ${type} event is missing string data.${field}`);
+  }
+}
+
+function parseTeamRoomEvent(value: unknown): TeamRoomEvent {
+  if (!isRecord(value) || typeof value.type !== "string" || !teamRoomEventTypes.has(value.type)) {
+    throw new Error("team stream returned an unknown event type");
+  }
+  const type = value.type;
+  if (type === "done") {
+    return { type: "done" };
+  }
+  if (typeof value.agentId !== "string" || value.agentId.length === 0 || !isRecord(value.data)) {
+    throw new Error(`team stream ${type} event has an invalid envelope`);
+  }
+  const data = value.data;
+  switch (type) {
+    case "content":
+    case "steer":
+      requireStringField(data, "content", type);
+      break;
+    case "content_delta":
+      requireStringField(data, "delta", type);
+      break;
+    case "tool_call":
+      requireStringField(data, "id", type);
+      requireStringField(data, "name", type);
+      requireStringField(data, "arguments", type);
+      break;
+    case "tool_result":
+      requireStringField(data, "id", type);
+      requireStringField(data, "name", type);
+      requireStringField(data, "result", type);
+      break;
+    case "error":
+      requireStringField(data, "message", type);
+      break;
+    case "team_worker_started":
+      requireStringField(data, "agentId", type);
+      requireStringField(data, "task", type);
+      break;
+    case "team_worker_completed":
+      requireStringField(data, "agentId", type);
+      requireStringField(data, "content", type);
+      break;
+    case "team_worker_failed":
+      requireStringField(data, "agentId", type);
+      requireStringField(data, "message", type);
+      break;
+    case "subagent_progress":
+      // The core event has optional progress fields, but the data envelope
+      // itself and top-level Agent identity are mandatory in Team streams.
+      break;
+  }
+  return value as unknown as TeamRoomEvent;
+}
+
+export async function listTeams(): Promise<AgentTeam[]> {
+  const res = await apiFetch("/api/teams");
+  if (!res.ok) throw new Error(await readError(res, "failed to list teams"));
+  const data = await res.json();
+  return Array.isArray(data?.teams) ? data.teams : [];
+}
+
+export async function getTeam(id: string): Promise<AgentTeam> {
+  const res = await apiFetch(`/api/teams/${encodeURIComponent(id)}`);
+  if (!res.ok) throw new Error(await readError(res, "failed to load team"));
+  return res.json();
+}
+
+export async function createTeam(input: TeamWriteInput): Promise<AgentTeam> {
+  const res = await apiFetch("/api/teams", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) throw new Error(await readError(res, "failed to create team"));
+  return res.json();
+}
+
+export async function updateTeam(id: string, input: TeamWriteInput): Promise<AgentTeam> {
+  const res = await apiFetch(`/api/teams/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) throw new Error(await readError(res, "failed to update team"));
+  return res.json();
+}
+
+export async function deleteTeam(id: string): Promise<void> {
+  const res = await apiFetch(`/api/teams/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!res.ok) throw new Error(await readError(res, "failed to delete team"));
+}
+
+export async function getTeamRoom(id: string): Promise<TeamRoomSnapshot> {
+  const res = await apiFetch(`/api/teams/${encodeURIComponent(id)}/room`);
+  if (!res.ok) throw new Error(await readError(res, "failed to load team room"));
+  const data = await res.json();
+  return {
+    team: data.team,
+    history: Array.isArray(data.history) ? data.history : [],
+  };
+}
+
+export async function sendTeamRoomStream(
+  id: string,
+  message: string,
+  onEvent: (event: TeamRoomEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await apiFetch(`/api/teams/${encodeURIComponent(id)}/room/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message }),
+    signal,
+  });
+  if (!res.ok) throw new Error(await readError(res, "team stream failed"));
+  const contentType = res.headers.get("content-type") || "";
+  if (!contentType.toLowerCase().includes("text/event-stream")) {
+    throw new Error("team stream returned an unexpected content type");
+  }
+  if (!res.body) throw new Error("team stream ended without a response body");
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let sawDone = false;
+  try {
+    while (!sawDone) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() || "";
+      for (const frame of frames) {
+        const data = frame
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart())
+          .join("\n");
+        if (!data) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(data) as unknown;
+        } catch {
+          throw new Error("team stream returned a malformed event");
+        }
+        const event = parseTeamRoomEvent(parsed);
+        onEvent(event);
+        if (event.type === "done") {
+          sawDone = true;
+          break;
+        }
+      }
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* stream already closed */ }
+  }
+  if (!sawDone && !signal?.aborted) {
+    throw new Error("team stream ended without a terminal done event");
+  }
 }

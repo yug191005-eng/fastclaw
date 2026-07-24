@@ -11,7 +11,7 @@ import (
 // SubAgentSpawner is the interface for spawning sub-agents.
 type SubAgentSpawner interface {
 	// SpawnSubAgent sends a task to another agent and returns its response.
-	SpawnSubAgent(ctx context.Context, agentID string, msg bus.InboundMessage) string
+	SpawnSubAgent(ctx context.Context, agentID string, msg bus.InboundMessage) (string, error)
 }
 
 type spawnSubagentArgs struct {
@@ -63,7 +63,6 @@ func makeSubAgentTool(spawner SubAgentSpawner, callerAgentID string) ToolFunc {
 			Source:   bus.SourceSubAgent,
 		}
 
-		result := spawner.SpawnSubAgent(ctx, args.AgentID, msg)
-		return result, nil
+		return spawner.SpawnSubAgent(ctx, args.AgentID, msg)
 	}
 }

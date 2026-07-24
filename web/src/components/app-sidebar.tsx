@@ -25,6 +25,7 @@ import {
   KeyRoundIcon,
   LayoutDashboardIcon,
   MessagesSquareIcon,
+  NetworkIcon,
   PlusIcon,
   SettingsIcon,
   SparklesIcon,
@@ -77,11 +78,13 @@ const OVERVIEW_ITEM: NavItem = {
 
 const USER_AGENT_GROUP: NavItem[] = [
   { title: "Agents", url: "/agents/", icon: BotIcon },
+  { title: "Teams", url: "/teams/", icon: NetworkIcon },
   { title: "Models", url: "/models/", icon: BrainIcon },
 ];
 
 const ADMIN_AGENT_GROUP: NavItem[] = [
   { title: "Agents", url: "/agents/", icon: BotIcon },
+  { title: "Teams", url: "/teams/", icon: NetworkIcon },
   { title: "Models", url: "/models/", icon: BrainIcon },
   { title: "Skills", url: "/skills/", icon: SparklesIcon },
   { title: "Tools", url: "/tools/", icon: WrenchIcon },
