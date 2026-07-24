@@ -201,6 +201,9 @@ func (s *Server) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if ident, ok := auth.FromContext(r.Context()); ok {
+		s.refreshAuthorizedAgents(r.Context(), space, ident)
+	}
 
 	// Body field beats header — same precedence as `user`. Lets app
 	// callers send everything in one JSON without juggling headers.
@@ -209,6 +212,25 @@ func (s *Server) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		agentID = req.AgentID
 	}
 	ag := resolveAgent(space, agentID)
+	// A different gateway replica may still hold a UserSpace cached before
+	// create_agent committed. For explicit IDs, authorize against fresh
+	// request ACL/DB state and lazily attach instead of misrouting or waiting
+	// for idle eviction.
+	if ag == nil && agentID != "" {
+		if ident, ok := auth.FromContext(r.Context()); ok {
+			authorized := ident.AuthMethod == "apikey" && ident.CanAccessAgent(agentID)
+			if ident.AuthMethod == "session" && s.authResolver != nil {
+				authorized, _ = s.authResolver.AuthorizeAgent(r.Context(), ident, agentID)
+			}
+			if authorized {
+				if injector, ok := s.resolver.(AgentInjector); ok {
+					if err := injector.EnsureAgent(r.Context(), space.UserID, agentID); err == nil {
+						ag = space.Agents.AgentByID(agentID)
+					}
+				}
+			}
+		}
+	}
 	if ag == nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{
 			"error": map[string]string{"message": "agent not found", "type": "not_found_error"},
@@ -288,7 +310,7 @@ func (s *Server) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	msg := bus.InboundMessage{
 		Channel:   channel,
 		ChatID:    sessionKey,
-		UserID:    "api-user",
+		UserID:    space.UserID,
 		Text:      userText,
 		PeerKind:  "dm",
 		Params:    req.Params,
@@ -401,23 +423,14 @@ func (s *Server) fullResponse(w http.ResponseWriter, reply, chatID, model string
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// resolveAgent picks an agent out of the caller's user space, preferring an
-// explicit agent ID from the x-fastclaw-agent-id header and falling back to
-// the default / first agent.
+// resolveAgent picks an Agent out of the caller's UserSpace. An explicit ID
+// is strict: a stale/missing entry returns nil rather than silently executing
+// against another Agent. Without an explicit ID only Manager's deterministic
+// default is accepted; callers with multiple ordinary Agents must choose one.
 func resolveAgent(space *UserSpaceView, agentID string) *agent.Agent {
 	mgr := space.Agents
 	if agentID != "" {
-		if ag := mgr.AgentByID(agentID); ag != nil {
-			return ag
-		}
+		return mgr.AgentByID(agentID)
 	}
-	if def := mgr.DefaultAgent(); def != nil {
-		return def
-	}
-	all := mgr.All()
-	if len(all) > 0 {
-		return all[0]
-	}
-	return nil
+	return mgr.DefaultAgent()
 }
-

@@ -8,6 +8,7 @@ import (
 	"github.com/fastclaw-ai/fastclaw/internal/agent/tools"
 	"github.com/fastclaw-ai/fastclaw/internal/bus"
 	"github.com/fastclaw-ai/fastclaw/internal/config"
+	"github.com/fastclaw-ai/fastclaw/internal/creator"
 	"github.com/fastclaw-ai/fastclaw/internal/provider"
 	"github.com/fastclaw-ai/fastclaw/internal/session"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
@@ -50,6 +51,10 @@ type managerOpts struct {
 	quotaStore      usage.QuotaStore
 	userID          string
 	globalSkillsCfg config.SkillsCfg
+	// agentCreated is called after a conversational create_agent commit.
+	// Gateway uses it to invalidate the owner's cached UserSpace so the
+	// next request rebuilds the complete runtime around the new Agent.
+	agentCreated func(ownerUserID string)
 }
 
 func WithSessionStore(st session.SessionStore) ManagerOption {
@@ -82,6 +87,12 @@ func WithWorkspaceStore(ws workspace.Store) ManagerOption {
 // review and are wrong for short-fuse reminders).
 func WithDataStore(st store.Store) ManagerOption {
 	return func(o *managerOpts) { o.dataStore = st }
+}
+
+// WithAgentCreatedHook installs the cache invalidation callback used by the
+// built-in Agent Creator after an atomic create commits.
+func WithAgentCreatedHook(fn func(ownerUserID string)) ManagerOption {
+	return func(o *managerOpts) { o.agentCreated = fn }
 }
 
 // WithMeter installs the admin-level token meter on every agent so each
@@ -151,14 +162,39 @@ func NewManager(resolved []config.ResolvedAgent, prov provider.Provider, mb *bus
 		)
 	}
 
-	// If only one agent, make it the default
+	// Preserve the historical routing rule after the quota-exempt built-in
+	// Creator is added: one ordinary Agent remains the user's implicit
+	// default. If Creator is literally the only Agent, it is the default.
+	m.recomputeDefaultAgent()
+
+	return m, nil
+}
+
+// recomputeDefaultAgent treats the built-in Creator as an auxiliary Agent for
+// implicit routing. This keeps an existing user's sole ordinary Agent as the
+// default after Creator backfill, while still making Creator usable when it is
+// the account's only Agent.
+func (m *Manager) recomputeDefaultAgent() {
+	m.defaultAgent = nil
 	if len(m.agents) == 1 {
 		for _, ag := range m.agents {
 			m.defaultAgent = ag
 		}
+		return
 	}
-
-	return m, nil
+	creatorID := creator.AgentID(m.uid)
+	var only *Agent
+	count := 0
+	for id, ag := range m.agents {
+		if id == creatorID {
+			continue
+		}
+		only = ag
+		count++
+	}
+	if count == 1 {
+		m.defaultAgent = only
+	}
 }
 
 // buildAgent constructs an Agent and wires every store the Manager
@@ -258,6 +294,14 @@ func (m *Manager) buildAgent(rc config.ResolvedAgent, prov provider.Provider, mb
 		// scope-prefs lookup, hence wired here and re-applied by
 		// ReloadWorkspaceFiles after every ctxBuilder rebuild.
 		ag.ctxBuilder.SetTimezoneResolver(ag.chatterLocation)
+		// Only the deterministic per-user Agent Creator receives the
+		// privileged top-level provisioning tool. Ordinary Agents never
+		// register it, even though create_agent is in the chatbot allowlist.
+		if creator.IsCreatorAgentID(rc.ID, rc.UserID) {
+			if bundleStore, ok := m.opts.dataStore.(store.AgentBundleCreator); ok {
+				tools.RegisterCreateAgent(ag.registry, bundleStore, rc.UserID, rc.Model, m.opts.agentCreated)
+			}
+		}
 	}
 	// Stamp agentID even when no workspaceStore is wired (single-user
 	// local mode), so usage metering can record per-agent rollups.
@@ -269,6 +313,13 @@ func (m *Manager) buildAgent(rc config.ResolvedAgent, prov provider.Provider, mb
 	if m.opts.quotaStore != nil {
 		ag.SetQuotaStore(m.opts.quotaStore)
 	}
+	// Agent Creator is a focused privileged surface, not a general-purpose
+	// chatbot. Restrict the executable registry (not just LLM definitions) so
+	// exec, file, plugin, MCP, billing, and hallucinated tool calls cannot
+	// provide a prompt-poisoning or provisioning side channel.
+	if creator.IsCreatorAgentID(rc.ID, rc.UserID) {
+		ag.registry.RetainOnly("create_agent")
+	}
 	return ag
 }
 
@@ -278,6 +329,7 @@ func (m *Manager) AddAgent(rc config.ResolvedAgent, prov provider.Provider, mb *
 		return fmt.Errorf("agent %q already exists", rc.ID)
 	}
 	m.agents[rc.ID] = m.buildAgent(rc, prov, mb)
+	m.recomputeDefaultAgent()
 	slog.Info("agent added dynamically", "id", rc.ID, "model", rc.Model)
 	return nil
 }
@@ -302,6 +354,7 @@ func (m *Manager) AddAgentWithSkillsCfg(rc config.ResolvedAgent, prov provider.P
 	m.opts.globalSkillsCfg = cfg
 	m.agents[rc.ID] = m.buildAgent(rc, prov, mb)
 	m.opts.globalSkillsCfg = prev
+	m.recomputeDefaultAgent()
 	slog.Info("agent added dynamically with override skills cfg", "id", rc.ID, "model", rc.Model)
 	return nil
 }
@@ -312,9 +365,7 @@ func (m *Manager) RemoveAgent(id string) {
 		return
 	}
 	delete(m.agents, id)
-	if m.defaultAgent != nil && m.defaultAgent.Name() == id {
-		m.defaultAgent = nil
-	}
+	m.recomputeDefaultAgent()
 	slog.Info("agent removed dynamically", "id", id)
 }
 
@@ -323,7 +374,8 @@ func (m *Manager) AgentByID(id string) *Agent {
 	return m.agents[id]
 }
 
-// DefaultAgent returns the default agent (set when only one agent exists).
+// DefaultAgent returns the sole ordinary Agent, or Creator when it is the
+// account's only Agent. It is nil when multiple ordinary Agents exist.
 func (m *Manager) DefaultAgent() *Agent {
 	return m.defaultAgent
 }

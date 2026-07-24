@@ -64,6 +64,8 @@ Open `http://localhost:18953` and login with your admin token.
 
 ### 3. Agent Management
 
+Every registered dashboard user automatically owns a private built-in **Agent Creator**. Open it and describe the Agent you want in one sentence; it asks only the necessary follow-up questions, previews the design, then creates a persistent top-level Agent after approval. The new Agent inherits the current model unless you choose another one, and receives personalized `SOUL.md`, `IDENTITY.md`, and optional `BOOTSTRAP.md` / `AGENTS.md` / `TOOLS.md` files. The built-in Creator does not consume `agent_quota`.
+
 Click an agent to enter its management panel:
 
 - **Chat** — Talk to the agent (debug/test)

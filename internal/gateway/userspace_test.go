@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/fastclaw-ai/fastclaw/internal/bus"
+	"github.com/fastclaw-ai/fastclaw/internal/creator"
 	"github.com/fastclaw-ai/fastclaw/internal/scope"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
 	"github.com/fastclaw-ai/fastclaw/internal/users"
@@ -142,5 +143,53 @@ func TestResolveChatterSeparatesIMSendersForRegularOwner(t *testing.T) {
 	// survives bot reconnections and is shared across agents.
 	if aliceAccount.ExternalID != "telegram:111" {
 		t.Fatalf("unexpected external id: %q", aliceAccount.ExternalID)
+	}
+}
+
+func TestLoadUserSpaceBackfillsBuiltinCreatorAndRegistersCreateTool(t *testing.T) {
+	db, err := store.NewDBStore("sqlite", "file:"+t.Name()+"?mode=memory&cache=shared")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	owner := &store.UserRecord{
+		ID: "u_history", Username: "history", Email: "history@example.test", PasswordHash: "x",
+		Role: users.RoleUser, Status: users.StatusActive, AgentQuota: 0,
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	if err := db.CreateUser(ctx, owner); err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+	if agents, _ := db.ListAgents(ctx, owner.ID); len(agents) != 0 {
+		t.Fatalf("fixture should start without agents: %#v", agents)
+	}
+
+	invalidated := ""
+	sp, err := loadUserSpace(ctx, owner.ID, bus.New(), db, nil, nil, nil, nil, nil, nil, func(uid string) { invalidated = uid })
+	if err != nil {
+		t.Fatalf("loadUserSpace: %v", err)
+	}
+	creatorID := creator.AgentID(owner.ID)
+	ag := sp.Agents.AgentByID(creatorID)
+	if ag == nil {
+		t.Fatalf("Creator %s was not loaded", creatorID)
+	}
+	if !ag.ToolRegistry().HasBuiltin("create_agent") {
+		t.Fatal("Creator did not receive create_agent")
+	}
+	registered := ag.RegisteredTools()
+	if len(registered) != 1 || registered[0].Name != "create_agent" {
+		t.Fatalf("Creator tool surface = %#v, want create_agent only", registered)
+	}
+	if invalidated != "" {
+		t.Fatalf("load-only backfill should not fire create callback, got %q", invalidated)
+	}
+	rec, err := db.GetAgent(ctx, creatorID)
+	if err != nil || !creator.IsCreatorRecord(rec) {
+		t.Fatalf("persisted Creator=%#v err=%v", rec, err)
 	}
 }

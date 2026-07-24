@@ -128,7 +128,7 @@ func (s *Server) saveUserConfig(r *http.Request, cfg *config.Config) error {
 	//   - super_admin with ?actAs=X    → write into user X's scope
 	//   - regular user                 → write into their own scope
 	uid := ""
-	if ok && ident.Role == "super_admin" {
+	if ok && ident.CanAdminPlatform() {
 		if ident.IsActingAs() {
 			uid = ident.EffectiveUserID()
 		}
@@ -329,7 +329,10 @@ func (s *Server) resolveAgent(r *http.Request, agentID string) AgentHandle {
 		canAttach := hasInjector &&
 			(ident.AuthMethod == "apikey" || ident.Role == users.RoleSuperAdmin)
 		if !canAttach && hasInjector && uid != "" && s.dataStore != nil {
-			if rec, err := s.dataStore.GetAgent(r.Context(), agentID); err == nil && rec != nil && rec.IsPublic {
+			if rec, err := s.dataStore.GetAgent(r.Context(), agentID); err == nil && rec != nil && (rec.UserID == uid || rec.IsPublic) {
+				// Owner match also covers cross-replica cache staleness after
+				// conversational creation: another pod may still hold the old
+				// UserSpace, so lazily attach the newly committed owned Agent.
 				canAttach = true
 			}
 		}
@@ -529,6 +532,10 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "read-only"})
 		return
 	}
+	if ident.AuthMethod == "apikey" && ident.APIKeyType == users.APIKeyTypeAgent {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "type=agent API keys cannot update account config"})
+		return
+	}
 	// PATCH semantics: load existing cfg, then decode the request into
 	// it. Go's json.Unmarshal leaves struct fields and map entries that
 	// aren't present in the JSON untouched, so /settings POSTing just
@@ -636,7 +643,7 @@ func (s *Server) reloadSystemSandbox() error {
 // callers can invalidate exactly the UserSpaces that were just touched.
 func (s *Server) scopeForSave(r *http.Request) (string, string) {
 	ident, ok := authIdentity(r)
-	if ok && ident.Role == "super_admin" {
+	if ok && ident.CanAdminPlatform() {
 		if !ident.IsActingAs() {
 			return scope.System, ""
 		}

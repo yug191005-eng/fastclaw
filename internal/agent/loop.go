@@ -16,6 +16,7 @@ import (
 
 	"github.com/fastclaw-ai/fastclaw/internal/agent/goal"
 	"github.com/fastclaw-ai/fastclaw/internal/agent/tools"
+	"github.com/fastclaw-ai/fastclaw/internal/auth"
 	"github.com/fastclaw-ai/fastclaw/internal/bus"
 	"github.com/fastclaw-ai/fastclaw/internal/channels"
 	"github.com/fastclaw-ai/fastclaw/internal/config"
@@ -1847,6 +1848,30 @@ func (a *Agent) releaseTurn() {
 	<-a.turnGate
 }
 
+// callerHasAdminToolAccess refines channel ownership with credential tier.
+// Non-admin API keys may drive their assigned Agent, but they cannot use
+// owner-only identity/configuration tools (especially against Agent Creator).
+func (a *Agent) callerHasAdminToolAccess(ctx context.Context, msg bus.InboundMessage) bool {
+	if !a.isAdminChatter(msg) {
+		return false
+	}
+	if ident, ok := auth.FromContext(ctx); ok && ident.AuthMethod == "apikey" && !ident.CanAdminPlatform() {
+		return false
+	}
+	return true
+}
+
+// callerCanCreateOwnedAgent is separate from identity-file administration:
+// a user-tier API key may create an Agent for its owner, but an agent-tier key
+// may not, and neither tier receives write access to the Creator definition.
+func (a *Agent) callerCanCreateOwnedAgent(ctx context.Context, msg bus.InboundMessage) bool {
+	if !a.isAdminChatter(msg) {
+		return false
+	}
+	ident, ok := auth.FromContext(ctx)
+	return ok && ident.CanCreateAgent()
+}
+
 // HandleMessage processes an inbound message through the ReAct loop.
 func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) string {
 	if !a.acquireTurn(ctx) {
@@ -1952,7 +1977,11 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// admin. File tools use this to refuse identity-file reads from
 	// regular chatters (SOUL/IDENTITY/BOOTSTRAP/... leak as verbatim
 	// chat replies otherwise).
-	a.registry.SetCallerIsAdmin(a.isAdminChatter(msg))
+	a.registry.SetCallerIsAdmin(a.callerHasAdminToolAccess(ctx, msg))
+	a.registry.SetCallerCanCreateOwnedAgent(a.callerCanCreateOwnedAgent(ctx, msg))
+	// Privileged conversational tools distinguish genuine user turns from
+	// cron/subagent/heartbeat/goal continuations using this trusted field.
+	a.registry.SetMessageSource(msg.Source)
 	// Plumb the persistent session_key for goal-scoped tools.
 	// SetSessionID above uses msg.ChatID (the channel-level chat
 	// identifier); goal tools need the durable session.Session.SessionKey
@@ -2742,7 +2771,11 @@ func (a *Agent) handleMessageStreamUnlocked(ctx context.Context, msg bus.Inbound
 		sess.SetProviderModel(prov, mdl)
 	}
 	a.bindSession(ctx, msg.Channel, msg.AccountID, msg.ChatID, msg.ProjectID)
-	a.registry.SetCallerIsAdmin(a.isAdminChatter(msg))
+	a.registry.SetCallerIsAdmin(a.callerHasAdminToolAccess(ctx, msg))
+	a.registry.SetCallerCanCreateOwnedAgent(a.callerCanCreateOwnedAgent(ctx, msg))
+	// Privileged conversational tools distinguish genuine user turns from
+	// cron/subagent/heartbeat/goal continuations using this trusted field.
+	a.registry.SetMessageSource(msg.Source)
 	a.registry.SetGoalSessionKey(sess.SessionKey())
 	// Per-user file writes (USER.md / MEMORY.md) need to land in the
 	// per-turn chatter's row, not the UserSpace owner — see
@@ -3238,6 +3271,10 @@ var chatbotBuiltinAllowlist = []string{
 	// extension mechanism — without exec the chatbot can't run them.
 	"exec",
 	"load_skill",
+	// Registered only on the per-user built-in Agent Creator. Keeping the
+	// name in the chatbot allowlist lets that focused assistant stay in
+	// chatbot prompt mode without exposing creation on ordinary chatbots.
+	"create_agent",
 }
 
 // builtinAllowForMode returns the built-in tool name allowlist for the

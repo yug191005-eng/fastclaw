@@ -9,6 +9,7 @@ import (
 
 	"github.com/fastclaw-ai/fastclaw/internal/auth"
 	"github.com/fastclaw-ai/fastclaw/internal/config"
+	"github.com/fastclaw-ai/fastclaw/internal/creator"
 	"github.com/fastclaw-ai/fastclaw/internal/scope"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
 	"github.com/fastclaw-ai/fastclaw/internal/users"
@@ -44,7 +45,7 @@ func (s *Server) authorizeScope(w http.ResponseWriter, r *http.Request, sc, scop
 		jsonResponse(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
 		return false
 	}
-	if ident.Role == users.RoleSuperAdmin {
+	if ident.CanAdminPlatform() {
 		return true
 	}
 	switch sc {
@@ -62,6 +63,10 @@ func (s *Server) authorizeScope(w http.ResponseWriter, r *http.Request, sc, scop
 	case scope.User:
 		if scopeID != ident.UserID {
 			jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cannot manage other users' configs"})
+			return false
+		}
+		if op == scopeWrite && ident.AuthMethod == "apikey" && ident.APIKeyType == users.APIKeyTypeAgent {
+			jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "type=agent API keys cannot mutate user scope"})
 			return false
 		}
 		// app_user accounts are end-users provisioned by a downstream
@@ -85,6 +90,14 @@ func (s *Server) authorizeScope(w http.ResponseWriter, r *http.Request, sc, scop
 		rec, err := s.dataStore.GetAgent(r.Context(), scopeID)
 		if err != nil || rec == nil {
 			jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "agent not yours"})
+			return false
+		}
+		if ident.AuthMethod == "apikey" && !ident.CanAccessAgent(scopeID) {
+			jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "API key is not scoped to this agent"})
+			return false
+		}
+		if op == scopeWrite && creator.IsCreatorRecord(rec) && ident.AuthMethod == "apikey" && !ident.CanAdminPlatform() {
+			jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "built-in Agent Creator requires owner session or admin key"})
 			return false
 		}
 		if rec.UserID == ident.UserID {
@@ -146,7 +159,7 @@ func scopeFromQuery(r *http.Request) (string, string) {
 	scopeID := r.URL.Query().Get("scopeId")
 	if sc == "" {
 		ident, _ := auth.FromContext(r.Context())
-		if ident.Role == users.RoleSuperAdmin {
+		if ident.CanAdminPlatform() {
 			sc = scope.System
 		} else {
 			sc = scope.User

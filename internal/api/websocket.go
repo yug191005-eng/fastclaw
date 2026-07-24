@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 
@@ -59,6 +61,7 @@ func (s *Server) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	authenticated := false
 	var wsIdent auth.Identity
+	var wsToken string
 
 	for {
 		_, raw, err := conn.ReadMessage()
@@ -94,14 +97,11 @@ func (s *Server) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 				s.wsRespondError(conn, frame.ID, "authentication failed")
 				continue
 			}
-			// Stash the full resolved identity — type + ACL + everything
-			// — so later frames (`agents.list`, future verbs) reuse the
-			// same authorization context the HTTP path uses. The previous
-			// `auth.Identity{UserID, AuthMethod:"apikey"}` rebuild dropped
-			// APIKeyType and APIKeyAgents, so CanAccessAgent's apikey
-			// branch returned false for every agent and the list came
-			// back empty regardless of scope.
+			// Validate the handshake and retain the bearer token. Later request
+			// frames re-resolve it so revocation and type=user Agent ownership
+			// changes take effect without reconnecting.
 			wsIdent = ident
+			wsToken = params.Auth.Token
 			authenticated = true
 			s.wsRespondOK(conn, frame.ID, json.RawMessage(`{}`))
 
@@ -111,11 +111,17 @@ func (s *Server) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			space, err := s.resolver.UserSpaceFor(wsIdent.UserID)
+			// Re-resolve on every request frame. A type=user key automatically
+			// gains its owner's newly created Agents, and another replica may
+			// still hold a pre-create UserSpace cache; both facts can change
+			// after the WebSocket connect handshake.
+			space, freshIdent, err := s.resolveWebSocketAgentSpace(r.Context(), wsToken)
 			if err != nil {
-				s.wsRespondError(conn, frame.ID, "user space unavailable: "+err.Error())
+				authenticated = false
+				s.wsRespondError(conn, frame.ID, "authentication or user space refresh failed")
 				continue
 			}
+			wsIdent = freshIdent
 			payload, _ := json.Marshal(map[string]any{"agents": buildAgentList(space, wsIdent)})
 			s.wsRespondOK(conn, frame.ID, payload)
 
@@ -123,6 +129,25 @@ func (s *Server) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			s.wsRespondError(conn, frame.ID, "unknown method: "+frame.Method)
 		}
 	}
+}
+
+// resolveWebSocketAgentSpace performs the per-frame equivalent of HTTP auth
+// middleware plus refreshAuthorizedAgents. Keeping it outside the connection
+// loop makes the freshness contract directly testable.
+func (s *Server) resolveWebSocketAgentSpace(ctx context.Context, token string) (*UserSpaceView, auth.Identity, error) {
+	if s.authResolver == nil || s.resolver == nil {
+		return nil, auth.Identity{}, errors.New("websocket auth not configured")
+	}
+	ident, err := s.authResolver.ResolveBearer(ctx, token)
+	if err != nil {
+		return nil, auth.Identity{}, err
+	}
+	space, err := s.resolver.UserSpaceFor(ident.UserID)
+	if err != nil {
+		return nil, auth.Identity{}, err
+	}
+	s.refreshAuthorizedAgents(ctx, space, ident)
+	return space, ident, nil
 }
 
 func (s *Server) wsRespondOK(conn *websocket.Conn, id string, payload json.RawMessage) {

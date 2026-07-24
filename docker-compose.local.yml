@@ -1,0 +1,24 @@
+services:
+  fastclaw:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fastclaw-local:dev
+    container_name: fastclaw-local
+    restart: unless-stopped
+    ports:
+      - "18953:18953"
+    volumes:
+      - fastclaw-data:/data/.fastclaw
+    environment:
+      TZ: Asia/Shanghai
+      FASTCLAW_HOME: /data/.fastclaw
+      FASTCLAW_BIND: all
+      FASTCLAW_PORT: "18953"
+      FASTCLAW_STORAGE_TYPE: sqlite
+      FASTCLAW_STORAGE_AUTO_MIGRATE: "true"
+      FASTCLAW_LOG_LEVEL: info
+    command: ["gateway"]
+
+volumes:
+  fastclaw-data:

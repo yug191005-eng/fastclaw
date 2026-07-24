@@ -34,7 +34,7 @@ import (
 type channelOut struct {
 	Type           string `json:"type"`
 	AccountID      string `json:"accountId"`
-	BotUsername     string `json:"botUsername,omitempty"`
+	BotUsername    string `json:"botUsername,omitempty"`
 	BotToken       string `json:"botToken"` // masked
 	Enabled        bool   `json:"enabled"`
 	SharedIdentity bool   `json:"sharedIdentity"`
@@ -79,6 +79,16 @@ func (s *Server) resolveChannelBindingScope(w http.ResponseWriter, r *http.Reque
 		return "", "", false
 	}
 	ident, _ := auth.FromContext(r.Context())
+	// API credentials are constrained by their explicit Agent ACL before
+	// account ownership; a key scoped to sibling A must not inherit its
+	// owner's access to sibling B (including Agent Creator).
+	if ident.AuthMethod == "apikey" && !ident.CanAccessAgent(agentID) {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"error": "API key is not scoped to this agent"})
+		return "", "", false
+	}
+	if !s.requireBuiltinAgentMutable(w, r, rec) {
+		return "", "", false
+	}
 	if rec.UserID == uid || (ident.AuthMethod != "" && ident.CanAdminPlatform()) {
 		return uid, agentID, true
 	}
@@ -225,7 +235,7 @@ func flattenChannelRecords(rows []store.ChannelRecord, source string) []channelO
 			out = append(out, channelOut{
 				Type:           rec.Type,
 				AccountID:      accountID,
-				BotUsername:     accountID,
+				BotUsername:    accountID,
 				BotToken:       maskAPIKey(tok),
 				Enabled:        rec.Enabled,
 				SharedIdentity: rec.SharedIdentity,
@@ -1235,11 +1245,11 @@ func (s *Server) handleConnectAgentLINE(w http.ResponseWriter, r *http.Request) 
 		s.hotRegisterChannelRecord(*ch)
 	}
 	jsonResponse(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"botUserId":   userID,
-		"botName":     displayName,
-		"basicId":     basicID,
-		"webhookUrl":  lineWebhookPathFor(r, userID),
+		"ok":         true,
+		"botUserId":  userID,
+		"botName":    displayName,
+		"basicId":    basicID,
+		"webhookUrl": lineWebhookPathFor(r, userID),
 	})
 }
 

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/fastclaw-ai/fastclaw/internal/agent/tools"
 	"github.com/fastclaw-ai/fastclaw/internal/provider"
 )
 
@@ -79,7 +80,7 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 	// we're wrapping, not detaching.
 	subCtx, cancel := context.WithTimeout(ctx, subagentDefaultTimeout)
 	defer cancel()
-	ctx = subCtx
+	ctx = tools.WithAgentCreationBlocked(subCtx)
 
 	systemPrompt := a.ctxBuilder.BuildSystemPrompt() + subagentSystemSuffix()
 	messages := []provider.Message{
@@ -87,12 +88,12 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 		{Role: "user", Content: task},
 	}
 
-	// Filter delegate_task out of the sub-agent's toolset — no nesting
-	// in v1. Other tools (web_fetch, exec, file ops, MCP, …) flow
-	// through unchanged.
+	// Filter delegation and privileged top-level provisioning out of the
+	// sub-agent toolset. The context carries an independent execution-time
+	// block as defense against providers returning undeclared tool calls.
 	var toolDefs []provider.Tool
 	for _, t := range a.registry.Definitions() {
-		if t.Function.Name == "delegate_task" {
+		if t.Function.Name == "delegate_task" || t.Function.Name == "create_agent" {
 			continue
 		}
 		toolDefs = append(toolDefs, t)
@@ -267,8 +268,7 @@ func subagentSystemSuffix() string {
 		"- If you can't complete the task, return a brief note " +
 		"explaining what you got and what blocked you. Partial " +
 		"structured output beats no output.\n" +
-		"- You have the parent's full tool set except `delegate_task` " +
-		"itself (no nesting). Use them as normal.\n" +
+		"- You have the parent's normal task tools except `delegate_task` and privileged top-level provisioning tools (no nesting and no resource creation). Use the available tools as normal.\n" +
 		"- You don't see the parent's prior conversation. Everything " +
 		"you need to do this task is in the user message below."
 }

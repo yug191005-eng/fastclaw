@@ -20,9 +20,9 @@ import (
 	"github.com/fastclaw-ai/fastclaw/internal/auth"
 	"github.com/fastclaw-ai/fastclaw/internal/buildinfo"
 	"github.com/fastclaw-ai/fastclaw/internal/config"
+	"github.com/fastclaw-ai/fastclaw/internal/creator"
 	"github.com/fastclaw-ai/fastclaw/internal/scope"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
-	"github.com/fastclaw-ai/fastclaw/internal/users"
 	"github.com/fastclaw-ai/fastclaw/internal/workspace"
 )
 
@@ -266,8 +266,12 @@ func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	ident, _ := auth.FromContext(r.Context())
 	out := make([]map[string]any, 0, len(owned))
 	for _, ar := range owned {
+		if ident.AuthMethod == "apikey" && !ident.CanAccessAgent(ar.ID) {
+			continue
+		}
 		desc, _ := ar.Config["description"].(string)
 		out = append(out, map[string]any{
 			"id":          ar.ID,
@@ -309,23 +313,6 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "name required"})
 		return
 	}
-	// Enforce per-user agent quota. -1 = unlimited (default), 0 = no
-	// self-creation (single-tenant customers — admin provisions for
-	// them via POST /api/users/{id}/agents under admin caller),
-	// N>0 = max N owned at once. Admin path bypasses this check.
-	if u, err := s.dataStore.GetUser(r.Context(), uid); err == nil && u != nil && u.AgentQuota >= 0 {
-		owned, err := s.dataStore.ListAgents(r.Context(), uid)
-		if err != nil {
-			jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		if int64(len(owned)) >= u.AgentQuota {
-			jsonResponse(w, http.StatusForbidden, map[string]any{
-				"error": fmt.Sprintf("agent quota reached (%d) — contact your admin to provision more", u.AgentQuota),
-			})
-			return
-		}
-	}
 	id, err := generateID("agt_")
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -334,23 +321,31 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	rec := &store.AgentRecord{
 		ID:     id,
 		UserID: uid,
-		Name:   req.Name,
+		Name:   strings.TrimSpace(req.Name),
 	}
 	if req.Description != "" {
 		// Description lives in the agents.config JSON blob — keeps the
-		// schema stable while still surfacing through GetAgentConfig and
-		// the agents.config namespace settings overlay.
+		// schema stable while still surfacing through GetAgentConfig.
 		rec.Config = map[string]interface{}{"description": req.Description}
 	}
-	if err := s.dataStore.SaveAgent(r.Context(), rec); err != nil {
-		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+	defaults := map[string]interface{}{}
+	if req.Model != "" {
+		defaults["model"] = req.Model
+	}
+	bundleStore, ok := s.dataStore.(store.AgentBundleCreator)
+	if !ok {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": "store does not support atomic agent creation"})
 		return
 	}
-	if req.Model != "" {
-		if err := s.saveAgentScopeModel(r, id, req.Model); err != nil {
-			jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
+	if err := bundleStore.CreateAgentBundle(r.Context(), &store.AgentBundle{Agent: *rec, Defaults: defaults}); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrAgentQuotaExceeded) {
+			status = http.StatusForbidden
+		} else if errors.Is(err, store.ErrAgentNameExists) {
+			status = http.StatusConflict
 		}
+		jsonResponse(w, status, map[string]any{"error": err.Error()})
+		return
 	}
 	s.invalidateUser(uid)
 	jsonResponse(w, http.StatusCreated, map[string]any{
@@ -401,11 +396,31 @@ func (s *Server) requireAgentOwner(w http.ResponseWriter, r *http.Request, agent
 		return nil
 	}
 	ident, _ := auth.FromContext(r.Context())
-	if rec.UserID != uid && ident.Role != users.RoleSuperAdmin {
+	if ident.AuthMethod == "apikey" && !ident.CanAccessAgent(agentID) {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"error": "API key is not scoped to this agent"})
+		return nil
+	}
+	if rec.UserID != uid && !ident.CanAdminPlatform() {
 		jsonResponse(w, http.StatusForbidden, map[string]any{"error": "not your agent"})
 		return nil
 	}
 	return rec
+}
+
+// requireBuiltinAgentMutable protects the platform-owned Creator definition
+// from non-admin API credentials, even when a type=agent key is explicitly
+// scoped to it. Such keys may chat with their assigned Agent but cannot poison
+// the Creator prompt and wait for a later owner session to approve creation.
+func (s *Server) requireBuiltinAgentMutable(w http.ResponseWriter, r *http.Request, rec *store.AgentRecord) bool {
+	if !creator.IsCreatorRecord(rec) {
+		return true
+	}
+	ident, _ := auth.FromContext(r.Context())
+	if ident.AuthMethod == "apikey" && !ident.CanAdminPlatform() {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"error": "built-in Agent Creator can only be modified from an owner session or admin key"})
+		return false
+	}
+	return true
 }
 
 // requireAgentReadable allows access when the caller is the owner, a
@@ -431,10 +446,10 @@ func (s *Server) callerOwnsAgent(r *http.Request, agentID string) bool {
 	}
 	uid := s.effectiveUserID(r)
 	ident, _ := auth.FromContext(r.Context())
-	if rec.UserID == uid || ident.Role == users.RoleSuperAdmin {
-		return true
+	if ident.AuthMethod == "apikey" {
+		return ident.CanAccessAgent(agentID)
 	}
-	if ident.AuthMethod == "apikey" && ident.CanAccessAgent(agentID) {
+	if rec.UserID == uid || ident.CanAdminPlatform() {
 		return true
 	}
 	return false
@@ -448,16 +463,17 @@ func (s *Server) requireAgentReadable(w http.ResponseWriter, r *http.Request, ag
 	}
 	uid := s.effectiveUserID(r)
 	ident, _ := auth.FromContext(r.Context())
-	if rec.UserID == uid || ident.Role == users.RoleSuperAdmin {
-		return true
+	// API keys are governed by their tier-derived ACL before account
+	// ownership. This prevents a key scoped to sibling A from inheriting
+	// its account owner's access to sibling B (including Agent Creator).
+	if ident.AuthMethod == "apikey" {
+		if ident.CanAccessAgent(agentID) {
+			return true
+		}
+		jsonResponse(w, http.StatusForbidden, map[string]any{"error": "API key is not scoped to this agent"})
+		return false
 	}
-	// CanAccessAgent is a hard check for apikeys (ACL) but a deferred
-	// "true" for session callers — the comment on Identity.CanAccessAgent
-	// spells this out. Only honor it for the apikey path; for session
-	// users we must do the explicit owner / public check ourselves,
-	// otherwise any signed-in user could GET another user's private
-	// agent via /api/agents/{id} and friends.
-	if ident.AuthMethod == "apikey" && ident.CanAccessAgent(agentID) {
+	if rec.UserID == uid || ident.CanAdminPlatform() {
 		return true
 	}
 	if rec.IsPublic && uid != "" {
@@ -474,6 +490,9 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	rec := s.requireAgentOwner(w, r, id)
 	if rec == nil {
+		return
+	}
+	if !s.requireBuiltinAgentMutable(w, r, rec) {
 		return
 	}
 	var req struct {
@@ -535,6 +554,10 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.IsPublic != nil {
+		if creator.IsCreatorRecord(rec) && *req.IsPublic {
+			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "built-in Agent Creator must remain private"})
+			return
+		}
 		rec.IsPublic = *req.IsPublic
 	}
 	// shareModelConfig controls whether a chatter using this agent
@@ -730,6 +753,9 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	if rec == nil {
 		return
 	}
+	if !s.requireBuiltinAgentMutable(w, r, rec) {
+		return
+	}
 	if err := s.dataStore.DeleteAgent(r.Context(), id); err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -914,6 +940,17 @@ func (s *Server) resolveSystemFileTarget(w http.ResponseWriter, r *http.Request,
 	}
 	caller := s.effectiveUserID(r)
 	ident, _ := auth.FromContext(r.Context())
+	if ident.AuthMethod == "apikey" && !ident.CanAccessAgent(agentID) {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"error": "API key is not scoped to this agent"})
+		return "", false
+	}
+	// Built-in Creator protection covers every prompt-bearing system file,
+	// including per-user USER.md and MEMORY.md. Otherwise a non-admin key
+	// could poison a later privileged owner session without changing the
+	// canonical identity files.
+	if !s.requireBuiltinAgentMutable(w, r, rec) {
+		return "", false
+	}
 	if agentIdentityFiles[name] {
 		if rec.UserID != caller && !ident.CanAdminPlatform() {
 			jsonResponse(w, http.StatusForbidden, map[string]any{"error": "not your agent"})
@@ -1406,7 +1443,8 @@ func (s *Server) handleAgentFileUpload(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusServiceUnavailable, map[string]any{"error": "no workspace store"})
 		return
 	}
-	if rec := s.requireAgentOwner(w, r, id); rec == nil {
+	rec := s.requireAgentOwner(w, r, id)
+	if rec == nil || !s.requireBuiltinAgentMutable(w, r, rec) {
 		return
 	}
 	if err := r.ParseMultipartForm(64 << 20); err != nil {
@@ -1500,7 +1538,7 @@ func (s *Server) requireOwnerOrSuperAdmin(w http.ResponseWriter, r *http.Request
 		jsonResponse(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 		return false
 	}
-	if ident.UserID == ownerID || ident.Role == users.RoleSuperAdmin {
+	if ident.UserID == ownerID || ident.CanAdminPlatform() {
 		return true
 	}
 	jsonResponse(w, http.StatusForbidden, map[string]any{"error": "forbidden"})

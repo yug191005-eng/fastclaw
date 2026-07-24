@@ -1,10 +1,10 @@
 package setup
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -39,6 +39,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	acct, err := s.accounts.Authenticate(r.Context(), req.Login, req.Password)
 	if err != nil {
 		jsonResponse(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "invalid credentials"})
+		return
+	}
+	if err := s.ensureCreatorAgent(r.Context(), acct.ID); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	cookie, err := s.authResolver.IssueSession(r.Context(), acct.ID)
@@ -374,6 +378,10 @@ func (s *Server) handleOnboard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if err := s.ensureCreatorAgent(r.Context(), acct.ID); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
 	cookie, err := s.authResolver.IssueSession(r.Context(), acct.ID)
 	if err == nil {
 		http.SetCookie(w, cookie)
@@ -469,6 +477,10 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if err := s.ensureCreatorAgent(r.Context(), acct.ID); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	jsonResponse(w, http.StatusCreated, map[string]any{"user": acct})
@@ -718,8 +730,12 @@ func (s *Server) handleListUserAgents(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	ident, _ := auth.FromContext(r.Context())
 	out := make([]map[string]any, 0, len(records))
 	for _, ar := range records {
+		if ident.AuthMethod == "apikey" && !ident.CanAccessAgent(ar.ID) {
+			continue
+		}
 		desc, _ := ar.Config["description"].(string)
 		out = append(out, map[string]any{
 			"id":          ar.ID,
@@ -775,27 +791,15 @@ func (s *Server) handleCreateUserAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	ident, _ := auth.FromContext(r.Context())
 	isAdmin := ident.CanAdminPlatform()
+	if !isAdmin && !ident.CanCreateAgent() {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"error": "type=agent api keys cannot create agents"})
+		return
+	}
 
 	var req adminCreateUserAgentReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
-	}
-
-	// Quota only applies on the self path. Admin provisioning is
-	// initiated by the platform and intentionally bypasses it.
-	if !isAdmin && target.AgentQuota >= 0 {
-		owned, err := s.dataStore.ListAgents(r.Context(), targetUserID)
-		if err != nil {
-			jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		if int64(len(owned)) >= target.AgentQuota {
-			jsonResponse(w, http.StatusForbidden, map[string]any{
-				"error": fmt.Sprintf("agent quota reached (%d) — contact your admin to provision more", target.AgentQuota),
-			})
-			return
-		}
 	}
 
 	var source *store.AgentRecord
@@ -835,28 +839,74 @@ func (s *Server) handleCreateUserAgent(w http.ResponseWriter, r *http.Request) {
 	if description != "" {
 		rec.Config = map[string]interface{}{"description": description}
 	}
-	if err := s.dataStore.SaveAgent(r.Context(), rec); err != nil {
-		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-		return
-	}
-
 	model := req.Model
 	if model == "" && source != nil {
 		model = s.agentScopeModel(r, source.ID)
 	}
-	if model != "" {
-		if err := s.saveAgentScopeModel(r, id, model); err != nil {
-			jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": "save model: " + err.Error()})
+
+	// Self-service creation shares the same owner lock, quota accounting,
+	// insert-only semantics, and atomic model write as create_agent.
+	if !isAdmin {
+		bundleStore, ok := s.dataStore.(store.AgentBundleCreator)
+		if !ok {
+			jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": "store does not support atomic agent creation"})
+			return
+		}
+		defaults := map[string]interface{}{}
+		if model != "" {
+			defaults["model"] = model
+		}
+		if err := bundleStore.CreateAgentBundle(r.Context(), &store.AgentBundle{Agent: *rec, Defaults: defaults}); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, store.ErrAgentQuotaExceeded) {
+				status = http.StatusForbidden
+			} else if errors.Is(err, store.ErrAgentNameExists) {
+				status = http.StatusConflict
+			}
+			jsonResponse(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		s.invalidateUser(targetUserID)
+		jsonResponse(w, http.StatusCreated, map[string]any{
+			"agent": map[string]any{"id": rec.ID, "userId": rec.UserID, "name": rec.Name, "description": description, "model": model, "isPublic": false},
+		})
+		return
+	}
+
+	// Explicit platform-admin provisioning bypasses user quota, but still uses
+	// the same transaction as self-service creation. Fork data is read first
+	// and then committed with the Agent row, settings, files, and knowledge
+	// chunks as one bundle.
+	bundleStore, ok := s.dataStore.(store.AgentBundleCreator)
+	if !ok {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": "store does not support atomic agent creation"})
+		return
+	}
+	settings := map[string]map[string]interface{}{}
+	provisioningFiles := map[string][]byte{}
+	var knowledge []store.AgentKnowledgeBundle
+	if source != nil {
+		var collectErr error
+		provisioningFiles, settings, knowledge, collectErr = s.collectForkAgentContent(r.Context(), source)
+		if collectErr != nil {
+			jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": "read fork content: " + collectErr.Error()})
 			return
 		}
 	}
-
-	// Fork content: identity files + agent-scope configs.
-	if source != nil {
-		if err := s.forkAgentContent(r, source, rec); err != nil {
-			jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": "fork content: " + err.Error()})
-			return
+	if model != "" {
+		defaults := settings["agents.defaults"]
+		if defaults == nil {
+			defaults = map[string]interface{}{}
+			settings["agents.defaults"] = defaults
 		}
+		defaults["model"] = model
+	}
+	if err := bundleStore.CreateAgentBundle(r.Context(), &store.AgentBundle{
+		Agent: *rec, ProvisioningFiles: provisioningFiles, Settings: settings, Knowledge: knowledge,
+		BypassQuota: true, SkipNameConflict: true,
+	}); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
 	}
 
 	s.invalidateUser(targetUserID)
@@ -890,65 +940,75 @@ var forkAgentScopeConfigs = map[string]bool{
 	"skills.entries":  true,
 }
 
-// forkAgentContent copies the source agent's owner-row identity files
-// and agent-scope configs into the destination agent. Best-effort per
-// file: a missing source file is skipped silently (the destination
-// just has no override for it, which the runtime handles via the
-// usual fallback paths).
-func (s *Server) forkAgentContent(r *http.Request, src, dst *store.AgentRecord) error {
+// collectForkAgentContent reads the complete fork payload before creation so
+// DBStore can commit the Agent, files, settings, and derived knowledge index
+// in one transaction. Missing optional identity files are skipped.
+func (s *Server) collectForkAgentContent(ctx context.Context, src *store.AgentRecord) (map[string][]byte, map[string]map[string]interface{}, []store.AgentKnowledgeBundle, error) {
+	files := map[string][]byte{}
+	settings := map[string]map[string]interface{}{}
+	var knowledge []store.AgentKnowledgeBundle
 	for _, name := range forkAgentFiles {
-		data, err := s.dataStore.GetAgentFileExact(r.Context(), src.ID, src.UserID, name)
+		data, err := s.dataStore.GetAgentFileExact(ctx, src.ID, src.UserID, name)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				continue
 			}
-			return err
+			return nil, nil, nil, err
 		}
-		if len(data) == 0 {
-			continue
-		}
-		if err := s.dataStore.SaveAgentFile(r.Context(), dst.ID, dst.UserID, name, data); err != nil {
-			return err
+		if len(data) > 0 {
+			files[name] = append([]byte(nil), data...)
 		}
 	}
-	// Knowledge base files ride along with the identity — the fork should
-	// answer from the same corpus. Reindex each copy so the destination
-	// agent's knowledge_search chunks exist without a re-upload.
-	docs, err := s.dataStore.ListAgentKnowledgeDocs(r.Context(), src.ID, src.UserID)
+	docs, err := s.dataStore.ListAgentKnowledgeDocs(ctx, src.ID, src.UserID)
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
 	for _, doc := range docs {
 		if doc.Content == "" {
 			continue
 		}
-		if err := s.dataStore.SaveAgentFile(r.Context(), dst.ID, dst.UserID, doc.Path, []byte(doc.Content)); err != nil {
-			return err
-		}
-		if err := s.indexKnowledgeFile(r.Context(), dst.ID, dst.UserID, doc.Path, []byte(doc.Content)); err != nil {
-			return err
-		}
+		data := []byte(doc.Content)
+		files[doc.Path] = data
+		knowledge = append(knowledge, store.AgentKnowledgeBundle{
+			Path: doc.Path, Hash: knowledgeFileHash(data), Chunks: chunkKnowledgeText(data),
+		})
 	}
-	rows, err := s.dataStore.ListConfigs(r.Context(), store.KindSetting, "", src.ID)
+	rows, err := s.dataStore.ListConfigs(ctx, store.KindSetting, "", src.ID)
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
 	for _, row := range rows {
 		if !forkAgentScopeConfigs[row.Name] {
 			continue
 		}
-		if err := scope.SaveSettingByScope(r.Context(), s.dataStore, scope.Agent, dst.ID, row.Name, row.Data); err != nil {
-			return err
+		data := make(map[string]interface{}, len(row.Data))
+		for k, v := range row.Data {
+			data[k] = v
 		}
+		settings[row.Name] = data
 	}
-	return nil
+	return files, settings, knowledge, nil
 }
 
 // handleCreateUserAPIKey issues an apikey owned by the path-resolved
 // user. Admin-or-self via requireUserOrAdmin:
 //   - admin caller may issue user/agent keys for any user
 //   - non-admin caller may issue keys only for themselves (id == self)
-//
+
+func canIssueAPIKeyType(ident auth.Identity, requestedType string) bool {
+	if ident.AuthMethod != "apikey" {
+		return true
+	}
+	// Programmatic key management is itself a platform capability. Only an
+	// admin-tier key may mint or manage more credentials; user/agent keys
+	// cannot bootstrap a sibling token and escape their original tier.
+	return ident.APIKeyType == users.APIKeyTypeAdmin
+}
+
+func canManageAPIKeys(ident auth.Identity) bool {
+	return ident.AuthMethod != "apikey" || ident.APIKeyType == users.APIKeyTypeAdmin
+}
+
 // type=admin is always rejected through this path — admin keys grant
 // platform-wide rights and shouldn't be auto-provisioned for a target
 // user; admin who needs an admin key issues one for themselves via
@@ -972,7 +1032,6 @@ func (s *Server) handleCreateUserAPIKey(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	ident, _ := auth.FromContext(r.Context())
-	isAdmin := ident.CanAdminPlatform()
 
 	var req createAPIKeyReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -984,6 +1043,10 @@ func (s *Server) handleCreateUserAPIKey(w http.ResponseWriter, r *http.Request) 
 	}
 	if !users.IsAPIKeyType(req.Type) {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "invalid type"})
+		return
+	}
+	if !canIssueAPIKeyType(ident, req.Type) {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"error": "this API key cannot issue the requested key type"})
 		return
 	}
 	if req.Type == users.APIKeyTypeAdmin {
@@ -1016,7 +1079,6 @@ func (s *Server) handleCreateUserAPIKey(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
-	_ = isAdmin // currently no admin-only branches inside; kept for future toggles
 	ak, token, err := s.apikeys.Create(r.Context(), targetUserID, req.Name, req.Type, req.AgentIDs)
 	if err != nil {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -1038,6 +1100,10 @@ func (s *Server) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
 	ident, ok := auth.FromContext(r.Context())
 	if !ok {
 		jsonResponse(w, http.StatusUnauthorized, map[string]any{"ok": false})
+		return
+	}
+	if !canManageAPIKeys(ident) {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "this API key cannot manage credentials"})
 		return
 	}
 	list, err := s.apikeys.List(r.Context(), ident.EffectiveUserID())
@@ -1098,7 +1164,11 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid type"})
 		return
 	}
-	if req.Type == users.APIKeyTypeAdmin && ident.Role != users.RoleSuperAdmin {
+	if !canIssueAPIKeyType(ident, req.Type) {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "this API key cannot issue the requested key type"})
+		return
+	}
+	if req.Type == users.APIKeyTypeAdmin && !ident.CanAdminPlatform() {
 		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "only super_admin may issue admin keys"})
 		return
 	}
@@ -1109,7 +1179,7 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		}
 		// Bind only agents the caller controls. Super_admin can bind
 		// anyone's; everyone else must own each one.
-		if ident.Role != users.RoleSuperAdmin {
+		if !ident.CanAdminPlatform() {
 			for _, aid := range req.AgentIDs {
 				rec, err := s.dataStore.GetAgent(r.Context(), aid)
 				if err != nil || rec == nil || rec.UserID != ident.UserID {
@@ -1134,13 +1204,17 @@ func (s *Server) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "read-only"})
 		return
 	}
+	if !canManageAPIKeys(ident) {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "this API key cannot manage credentials"})
+		return
+	}
 	id := r.PathValue("id")
 	rec, err := s.apikeys.Get(r.Context(), id)
 	if err != nil {
 		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "not found"})
 		return
 	}
-	if rec.UserID != ident.UserID && ident.Role != users.RoleSuperAdmin {
+	if rec.UserID != ident.UserID && !ident.CanAdminPlatform() {
 		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "forbidden"})
 		return
 	}
@@ -1157,13 +1231,17 @@ func (s *Server) handleRotateAPIKey(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "read-only"})
 		return
 	}
+	if !canManageAPIKeys(ident) {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "this API key cannot manage credentials"})
+		return
+	}
 	id := r.PathValue("id")
 	rec, err := s.apikeys.Get(r.Context(), id)
 	if err != nil {
 		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "not found"})
 		return
 	}
-	if rec.UserID != ident.UserID && ident.Role != users.RoleSuperAdmin {
+	if rec.UserID != ident.UserID && !ident.CanAdminPlatform() {
 		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "forbidden"})
 		return
 	}
@@ -1185,13 +1263,17 @@ func (s *Server) handleSetAPIKeyAgents(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "read-only"})
 		return
 	}
+	if !canManageAPIKeys(ident) {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "this API key cannot manage credentials"})
+		return
+	}
 	id := r.PathValue("id")
 	rec, err := s.apikeys.Get(r.Context(), id)
 	if err != nil {
 		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "not found"})
 		return
 	}
-	if rec.UserID != ident.UserID && ident.Role != users.RoleSuperAdmin {
+	if rec.UserID != ident.UserID && !ident.CanAdminPlatform() {
 		jsonResponse(w, http.StatusForbidden, map[string]any{"ok": false, "error": "forbidden"})
 		return
 	}
@@ -1200,7 +1282,7 @@ func (s *Server) handleSetAPIKeyAgents(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request"})
 		return
 	}
-	if ident.Role != users.RoleSuperAdmin {
+	if !ident.CanAdminPlatform() {
 		for _, aid := range req.AgentIDs {
 			ar, err := s.dataStore.GetAgent(r.Context(), aid)
 			if err != nil || ar == nil || ar.UserID != ident.UserID {

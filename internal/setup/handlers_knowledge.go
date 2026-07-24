@@ -12,7 +12,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/fastclaw-ai/fastclaw/internal/auth"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
 )
 
@@ -81,15 +80,11 @@ func (s *Server) handleUploadAgentKnowledgeFile(w http.ResponseWriter, r *http.R
 		return
 	}
 	id := r.PathValue("id")
-	rec, err := s.dataStore.GetAgent(r.Context(), id)
-	if err != nil || rec == nil {
-		jsonResponse(w, http.StatusNotFound, map[string]any{"error": "not found"})
+	rec := s.requireAgentOwner(w, r, id)
+	if rec == nil {
 		return
 	}
-	caller := s.effectiveUserID(r)
-	ident, _ := auth.FromContext(r.Context())
-	if rec.UserID != caller && !ident.CanAdminPlatform() {
-		jsonResponse(w, http.StatusForbidden, map[string]any{"error": "not your agent"})
+	if !s.requireBuiltinAgentMutable(w, r, rec) {
 		return
 	}
 	if err := r.ParseMultipartForm(maxKnowledgeFileBytes + 64*1024); err != nil {
@@ -202,15 +197,11 @@ func (s *Server) handleDeleteAgentKnowledgeFile(w http.ResponseWriter, r *http.R
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "invalid filename"})
 		return
 	}
-	rec, err := s.dataStore.GetAgent(r.Context(), id)
-	if err != nil || rec == nil {
-		jsonResponse(w, http.StatusNotFound, map[string]any{"error": "not found"})
+	rec := s.requireAgentOwner(w, r, id)
+	if rec == nil {
 		return
 	}
-	caller := s.effectiveUserID(r)
-	ident, _ := auth.FromContext(r.Context())
-	if rec.UserID != caller && !ident.CanAdminPlatform() {
-		jsonResponse(w, http.StatusForbidden, map[string]any{"error": "not your agent"})
+	if !s.requireBuiltinAgentMutable(w, r, rec) {
 		return
 	}
 	path := knowledgeFilePrefix + name

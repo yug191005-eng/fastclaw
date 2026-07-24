@@ -233,6 +233,38 @@ func (r *Resolver) ResolveSession(ctx context.Context, sid string) (Identity, er
 	}, nil
 }
 
+// OwnedAgentIDs returns the authoritative current Agent IDs for an account.
+// Session-authenticated API requests use this to repair a process-local
+// UserSpace after another replica creates an Agent.
+func (r *Resolver) OwnedAgentIDs(ctx context.Context, userID string) ([]string, error) {
+	recs, err := r.store.ListAgents(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(recs))
+	for _, rec := range recs {
+		ids = append(ids, rec.ID)
+	}
+	return ids, nil
+}
+
+// AuthorizeAgent performs an authoritative row-backed access check for an
+// explicit Agent request. It is primarily needed for session callers whose
+// Identity intentionally does not carry an Agent ACL.
+func (r *Resolver) AuthorizeAgent(ctx context.Context, ident Identity, agentID string) (bool, error) {
+	if ident.AuthMethod == "apikey" {
+		return ident.CanAccessAgent(agentID), nil
+	}
+	rec, err := r.store.GetAgent(ctx, agentID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return ident.Role == users.RoleSuperAdmin || rec.UserID == ident.UserID || rec.IsPublic, nil
+}
+
 // ResolveBearer turns a Bearer token into an Identity.
 func (r *Resolver) ResolveBearer(ctx context.Context, token string) (Identity, error) {
 	res, err := r.apikeys.LookupByToken(ctx, token)

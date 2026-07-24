@@ -176,6 +176,7 @@ const (
 // Registry holds all registered tools.
 type Registry struct {
 	tools       map[string]registeredTool
+	sealed      bool             // when true, registration/replacement is permanently disabled
 	sandboxRoot string           // if non-empty, file tools reject paths outside this dir
 	executor    sandbox.Executor // if non-nil, all file+exec tools route through this
 	// File tool roots. systemRoot is the agent metadata dir (SOUL.md etc.);
@@ -222,6 +223,11 @@ type Registry struct {
 	messageChannel   string
 	messageAccountID string
 	messageChatID    string
+	// messageSource is the trusted origin of the in-flight turn. Empty is
+	// bus.SourceUser; runtime-generated turns (cron/subagent/heartbeat/goal)
+	// carry a non-empty value. Privileged conversational tools require the
+	// genuine user source and fail closed otherwise.
+	messageSource string
 	// goalSessionKey is the persistent session_key (session.Session's
 	// opaque identifier) for the in-flight turn — distinct from
 	// sessionID above, which is just the channel's chatID. Goal tools
@@ -301,6 +307,11 @@ type Registry struct {
 	// configuration. Without that fail-closed default, a missed wire
 	// silently makes every chatter an admin.
 	callerIsAdmin bool
+	// callerCanCreateOwnedAgent is intentionally independent from
+	// callerIsAdmin. A user-tier API key may provision an Agent for its
+	// owner while remaining unable to read or modify owner-only identity
+	// files on Agent Creator.
+	callerCanCreateOwnedAgent bool
 	// envProvider + skillDirs cache the skill-env injection wiring set
 	// at agent boot via RegisterExecWithSkillEnv so a later
 	// SetExecutor (per-session) can re-register the sandboxed exec
@@ -506,6 +517,13 @@ func (r *Registry) SetCallerIsAdmin(v bool) {
 	r.callerIsAdmin = v
 }
 
+// SetCallerCanCreateOwnedAgent records the narrower per-turn provisioning
+// capability. It is kept separate from owner-only file administration so a
+// user-tier API key can create without being able to poison Creator prompts.
+func (r *Registry) SetCallerCanCreateOwnedAgent(v bool) {
+	r.callerCanCreateOwnedAgent = v
+}
+
 // SetProjectID scopes the registry's workspace.Store calls to a project
 // folder when non-empty, taking priority over the session scope so all
 // chats inside a project share files. Pair with SetSessionID at the top
@@ -603,6 +621,23 @@ func (r *Registry) SetMessageContext(channel, accountID, chatID string) {
 	r.messageChatID = chatID
 }
 
+// SetMessageSource records the trusted origin of the current inbound message.
+// The zero value is a genuine user message for backward compatibility.
+func (r *Registry) SetMessageSource(source string) { r.messageSource = source }
+
+// CanCreateOwnedAgent is the fail-closed runtime gate for create_agent.
+// The invoking UserSpace, actual Agent owner, and current chatter must all be
+// the same first-party account; this rejects public/foreign attachment even
+// though the legacy callerIsAdmin flag is relative to the UserSpace owner.
+func (r *Registry) CanCreateOwnedAgent(ownerUserID string) bool {
+	return ownerUserID != "" &&
+		r.messageSource == "" &&
+		r.callerCanCreateOwnedAgent &&
+		r.userID == ownerUserID &&
+		r.chatterUserID == ownerUserID &&
+		r.agentOwnerUserID == ownerUserID
+}
+
 // MessageChannel returns the channel of the in-flight turn, or "" if
 // not set (e.g. a tool invocation outside a chat context).
 func (r *Registry) MessageChannel() string { return r.messageChannel }
@@ -666,6 +701,9 @@ func (r *Registry) Register(name, description string, parameters interface{}, fn
 // RegisterFrom adds a tool to the registry with an explicit source.
 // Plugin-sourced tools can override built-in tools with the same name.
 func (r *Registry) RegisterFrom(name, description string, parameters interface{}, fn ToolFunc, source ToolSource) {
+	if r.sealed {
+		return
+	}
 	r.tools[name] = registeredTool{
 		def: provider.Tool{
 			Type: "function",
@@ -723,6 +761,24 @@ func (r *Registry) GetFunc(name string) ToolFunc {
 		return nil
 	}
 	return t.fn
+}
+
+// RetainOnly removes every registered tool except the named set, then seals
+// the registry against all later registrations or replacements. This is a
+// defense-in-depth boundary for focused privileged agents: it constrains both
+// LLM definitions and Execute lookups, so turn-time skill/sandbox wiring and
+// undeclared/hallucinated calls cannot restore a removed capability.
+func (r *Registry) RetainOnly(names ...string) {
+	allow := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		allow[name] = struct{}{}
+	}
+	for name := range r.tools {
+		if _, ok := allow[name]; !ok {
+			delete(r.tools, name)
+		}
+	}
+	r.sealed = true
 }
 
 // Definitions returns all tool definitions for the LLM.

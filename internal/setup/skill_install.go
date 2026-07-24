@@ -112,7 +112,8 @@ func (s *Server) authorizeSkillInstallTarget(w http.ResponseWriter, r *http.Requ
 		// Owner-only — Identity.CanAccessAgent is a deferred-true for
 		// session callers, so without an explicit owner check anyone
 		// could push a skill into anyone else's agent home dir.
-		return s.requireAgentOwner(w, r, agentID) != nil
+		rec := s.requireAgentOwner(w, r, agentID)
+		return rec != nil && s.requireBuiltinAgentMutable(w, r, rec)
 	}
 	ident, ok := auth.FromContext(r.Context())
 	if !ok {

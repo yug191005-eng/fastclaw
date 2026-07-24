@@ -168,10 +168,9 @@ func (s *Server) handleDeleteAgentSkill(w http.ResponseWriter, r *http.Request) 
 	}
 	id := r.PathValue("id")
 	name := r.PathValue("name")
-	// Mutation — owner-only. Identity.CanAccessAgent is a
-	// deferred-true for session callers and would let anyone delete
-	// skills off any agent.
-	if s.requireAgentOwner(w, r, id) == nil {
+	// Mutation — owner-only, with explicit built-in Creator protection.
+	rec := s.requireAgentOwner(w, r, id)
+	if rec == nil || !s.requireBuiltinAgentMutable(w, r, rec) {
 		return
 	}
 	homePath, err := config.AgentHomeDir(id)

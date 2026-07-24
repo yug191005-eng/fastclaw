@@ -21,10 +21,15 @@ type messageArgs struct {
 // caller doesn't care (e.g. tests, non-WeChat-bound deployments) —
 // AllowSplit defaults to false in that case.
 func RegisterMessage(r *Registry, mb *bus.MessageBus, allowSplitFn func() bool) {
-	r.tools["message"] = registeredTool{
-		def: r.tools["message"].def,
-		fn:  makeMessageTool(mb, allowSplitFn),
+	if r == nil || r.sealed {
+		return
 	}
+	tool, ok := r.tools["message"]
+	if !ok {
+		return
+	}
+	tool.fn = makeMessageTool(mb, allowSplitFn)
+	r.tools["message"] = tool
 }
 
 func registerMessage(r *Registry) {

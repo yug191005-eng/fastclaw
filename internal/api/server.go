@@ -128,6 +128,7 @@ func (s *Server) HandleListAgents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ident, _ := auth.FromContext(r.Context())
+	s.refreshAuthorizedAgents(r.Context(), space, ident)
 	writeJSON(w, http.StatusOK, map[string]any{"agents": buildAgentList(space, ident)})
 }
 
@@ -164,6 +165,40 @@ func (s *Server) userSpaceFor(r *http.Request) (*UserSpaceView, error) {
 		return nil, errors.New("unauthorized")
 	}
 	return s.resolver.UserSpaceFor(uid)
+}
+
+// refreshAuthorizedAgents reconciles freshly authorized Agent IDs with the
+// process-local UserSpace cache. API keys carry a per-request resolved ACL;
+// session identities query their current owned IDs through auth.Resolver.
+// This is the cross-replica path after create_agent commits on another pod.
+func (s *Server) refreshAuthorizedAgents(ctx context.Context, space *UserSpaceView, ident auth.Identity) {
+	if space == nil || space.Agents == nil {
+		return
+	}
+	var agentIDs []string
+	switch ident.AuthMethod {
+	case "apikey":
+		agentIDs = ident.APIKeyAgents
+	case "session":
+		if s.authResolver != nil {
+			agentIDs, _ = s.authResolver.OwnedAgentIDs(ctx, ident.UserID)
+		}
+	default:
+		return
+	}
+	if len(agentIDs) == 0 {
+		return
+	}
+	injector, ok := s.resolver.(AgentInjector)
+	if !ok {
+		return
+	}
+	for _, agentID := range agentIDs {
+		if agentID == "" || space.Agents.AgentByID(agentID) != nil {
+			continue
+		}
+		_ = injector.EnsureAgent(ctx, space.UserID, agentID)
+	}
 }
 
 // authMiddleware validates the apikey/cookie and stamps the resolved

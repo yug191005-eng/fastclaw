@@ -82,6 +82,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	if err := s.ensureCreatorAgent(r.Context(), acct.ID); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
 	cookie, err := s.authResolver.IssueSession(r.Context(), acct.ID)
 	if err == nil {
 		http.SetCookie(w, cookie)
