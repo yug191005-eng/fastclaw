@@ -172,6 +172,8 @@ type Gateway struct {
 	pluginMgr   *plugin.Manager
 	taskQueue   *taskqueue.Queue
 	store       store.Store
+	instanceID  string
+	teamOutbox  *TeamOutboxDispatcher
 	accounts    *users.Accounts
 	workspace   workspace.Store
 	sandboxPool sandbox.ExecutorPool
@@ -419,6 +421,7 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 	g := &Gateway{
 		bus:         mb,
 		store:       st,
+		instanceID:  holderID,
 		accounts:    accts,
 		workspace:   ws,
 		usage:       meter,
@@ -432,6 +435,7 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 		pluginMgr:   pluginMgr,
 		envCfg:      env,
 	}
+	g.teamOutbox = NewTeamOutboxDispatcher(st, g, holderID)
 
 	if webhookSrv != nil {
 		webhookSrv.SetHandler(&webhookAgentHandler{gateway: g})
@@ -640,6 +644,10 @@ func (g *Gateway) Run() error {
 	go func() { defer wg.Done(); g.processInbound(ctx) }()
 	wg.Add(1)
 	go func() { defer wg.Done(); g.chanMgr.Start(ctx) }()
+	if g.teamOutbox != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); g.teamOutbox.Start(ctx) }()
+	}
 	if g.scheduler != nil {
 		wg.Add(1)
 		go func() { defer wg.Done(); g.scheduler.Start(ctx) }()

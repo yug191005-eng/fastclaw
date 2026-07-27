@@ -87,6 +87,9 @@ func (d *DBStore) Migrate(ctx context.Context) error {
 			return fmt.Errorf("migrate: %w\nSQL: %s", err, stmt)
 		}
 	}
+	if err := d.migrateTeamFlowColumns(ctx); err != nil {
+		return fmt.Errorf("migrate Team flow columns: %w", err)
+	}
 	if err := d.migrateAgentFilesUserID(ctx); err != nil {
 		return fmt.Errorf("migrate agent_files.user_id: %w", err)
 	}
@@ -934,6 +937,28 @@ func (d *DBStore) migrateDropAgentGrants(ctx context.Context) error {
 	return nil
 }
 
+func (d *DBStore) migrateTeamFlowColumns(ctx context.Context) error {
+	columns := []struct {
+		table, name, ddl string
+	}{
+		{"team_projects", "iteration_template", `ALTER TABLE team_projects ADD COLUMN iteration_template TEXT NOT NULL DEFAULT ''`},
+		{"team_tasks", "revision_feedback", `ALTER TABLE team_tasks ADD COLUMN revision_feedback TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, column := range columns {
+		has, err := d.tableHasColumn(ctx, column.table, column.name)
+		if err != nil {
+			return err
+		}
+		if has {
+			continue
+		}
+		if _, err := d.db.ExecContext(ctx, column.ddl); err != nil {
+			return fmt.Errorf("add %s.%s: %w", column.table, column.name, err)
+		}
+	}
+	return nil
+}
+
 // migrateCronJobsFailureCount retrofits the failure_count column onto
 // pre-feature installs. Default 0 backfills existing rows as "healthy"
 // so the auto-delete threshold doesn't fire on first tick after the
@@ -1721,6 +1746,95 @@ func (d *DBStore) migrationSQL() []string {
 			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			PRIMARY KEY (user_id, agent_id, project_id)
 		)`,
+		// Durable AgentTeam collaboration state. These tables intentionally
+		// do not reuse workspace projects or live project runtimes: the
+		// database is the workflow source of truth while transports only
+		// deliver the resulting outbox events.
+		`CREATE TABLE IF NOT EXISTS team_projects (
+			id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL,
+			team_id TEXT NOT NULL,
+			requester_id TEXT NOT NULL DEFAULT '',
+			mode TEXT NOT NULL CHECK (mode IN ('DAG','LOOP')),
+			status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','active','paused','blocked','completed','cancelled')),
+			goal TEXT NOT NULL DEFAULT '',
+			acceptance_criteria TEXT NOT NULL DEFAULT '',
+			iteration_template TEXT NOT NULL DEFAULT '',
+			version BIGINT NOT NULL DEFAULT 1 CHECK (version > 0),
+			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_team_projects_owner ON team_projects (user_id, team_id, updated_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS team_tasks (
+			id TEXT PRIMARY KEY,
+			project_id TEXT NOT NULL,
+			assigned_agent_id TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','ready','delegated','running','submitted','accepted','revision','blocked','interrupted')),
+			specification TEXT NOT NULL DEFAULT '',
+			result TEXT NOT NULL DEFAULT '',
+			blocked_reason TEXT NOT NULL DEFAULT '',
+			revision_feedback TEXT NOT NULL DEFAULT '',
+			attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+			version BIGINT NOT NULL DEFAULT 1 CHECK (version > 0),
+			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE (project_id, id),
+			FOREIGN KEY (project_id) REFERENCES team_projects(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_team_tasks_project_status ON team_tasks (project_id, status, updated_at)`,
+		`CREATE TABLE IF NOT EXISTS team_task_dependencies (
+			project_id TEXT NOT NULL,
+			task_id TEXT NOT NULL,
+			depends_on_task_id TEXT NOT NULL,
+			PRIMARY KEY (project_id, task_id, depends_on_task_id),
+			FOREIGN KEY (project_id) REFERENCES team_projects(id) ON DELETE CASCADE,
+			FOREIGN KEY (project_id, task_id) REFERENCES team_tasks(project_id, id) ON DELETE CASCADE,
+			FOREIGN KEY (project_id, depends_on_task_id) REFERENCES team_tasks(project_id, id) ON DELETE CASCADE,
+			CHECK (task_id <> depends_on_task_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_team_task_dependencies_upstream ON team_task_dependencies (project_id, depends_on_task_id)`,
+		`CREATE TABLE IF NOT EXISTS team_loop_iterations (
+			project_id TEXT NOT NULL,
+			iteration INTEGER NOT NULL CHECK (iteration > 0),
+			max_iterations INTEGER NOT NULL CHECK (max_iterations > 0 AND iteration <= max_iterations),
+			status TEXT NOT NULL CHECK (status = 'completed'),
+			decision TEXT NOT NULL CHECK (decision IN ('continue','stop')),
+			summary TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (project_id, iteration),
+			FOREIGN KEY (project_id) REFERENCES team_projects(id) ON DELETE CASCADE
+		)`,
+		`CREATE TABLE IF NOT EXISTS team_events (
+			id TEXT PRIMARY KEY,
+			project_id TEXT NOT NULL,
+			task_id TEXT NOT NULL DEFAULT '',
+			event_type TEXT NOT NULL,
+			actor_agent_id TEXT NOT NULL DEFAULT '',
+			payload TEXT NOT NULL DEFAULT '{}',
+			idempotency_key TEXT NOT NULL UNIQUE,
+			sequence BIGINT NOT NULL,
+			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			UNIQUE (project_id, sequence),
+			FOREIGN KEY (project_id) REFERENCES team_projects(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_team_events_project_sequence ON team_events (project_id, sequence)`,
+		`CREATE TABLE IF NOT EXISTS team_outbox (
+			event_id TEXT NOT NULL,
+			destination TEXT NOT NULL,
+			payload TEXT NOT NULL DEFAULT '{}',
+			delivery_status TEXT NOT NULL DEFAULT 'pending' CHECK (delivery_status IN ('pending','processing','delivered','failed')),
+			retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+			available_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			locked_by TEXT NOT NULL DEFAULT '',
+			locked_until TIMESTAMP,
+			delivered_at TIMESTAMP,
+			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (event_id, destination),
+			FOREIGN KEY (event_id) REFERENCES team_events(id) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_team_outbox_delivery ON team_outbox (delivery_status, available_at, created_at)`,
 		// agent_goals backs the /goal feature: one persistent objective
 		// per (agent, session). The UNIQUE (agent_id, session_key)
 		// constraint is the source of truth for "this session already

@@ -147,6 +147,30 @@ type Store interface {
 	DeleteProjectRuntime(ctx context.Context, userID, agentID, projectID string) error
 	ListAllProjectRuntimes(ctx context.Context) ([]ProjectRuntimeRecord, error)
 
+	// --- Team collaboration flows (durable ProjectFlow / TaskFlow) ---
+	//
+	// These records are deliberately separate from workspace projects and
+	// project runtimes. Transition methods use optimistic concurrency and
+	// atomically append a domain event plus its optional outbox delivery.
+	CreateTeamProject(ctx context.Context, p *TeamProjectRecord, event TeamTransitionEvent) error
+	GetTeamProject(ctx context.Context, userID, projectID string) (*TeamProjectRecord, error)
+	ListTeamProjects(ctx context.Context, userID, teamID string) ([]TeamProjectRecord, error)
+	TransitionTeamProject(ctx context.Context, tr TeamProjectTransition) (*TeamProjectRecord, error)
+	CreateTeamTask(ctx context.Context, task *TeamTaskRecord, event TeamTransitionEvent) error
+	GetTeamTask(ctx context.Context, userID, projectID, taskID string) (*TeamTaskRecord, error)
+	ListTeamTasks(ctx context.Context, userID, projectID string) ([]TeamTaskRecord, error)
+	ReplaceTeamTaskDependencies(ctx context.Context, userID, projectID, taskID string, dependencyIDs []string, event TeamTransitionEvent) error
+	ListTeamTaskDependencies(ctx context.Context, userID, projectID string) ([]TeamTaskDependencyRecord, error)
+	TransitionTeamTask(ctx context.Context, tr TeamTaskTransition) (*TeamTaskRecord, error)
+	SaveTeamLoopIteration(ctx context.Context, iteration *TeamLoopIterationRecord, event TeamTransitionEvent) error
+	ListTeamLoopIterations(ctx context.Context, userID, projectID string) ([]TeamLoopIterationRecord, error)
+	ListTeamEvents(ctx context.Context, userID, projectID string, afterSequence int64) ([]TeamEventRecord, error)
+	ListTeamOutbox(ctx context.Context, userID, deliveryStatus string, limit int) ([]TeamOutboxRecord, error)
+	ClaimTeamOutbox(ctx context.Context, destination, claimToken string, now time.Time, lease time.Duration, limit int) ([]TeamOutboxDelivery, error)
+	RenewTeamOutbox(ctx context.Context, eventID, destination, claimToken string, lockedUntil time.Time) (bool, error)
+	AckTeamOutbox(ctx context.Context, eventID, destination, claimToken string, deliveredAt time.Time) (bool, error)
+	RetryTeamOutbox(ctx context.Context, eventID, destination, claimToken string, availableAt time.Time, terminal bool) (bool, error)
+
 	// --- Session messages (append-only per-turn archive) ---
 	//
 	// Mirrors every Append into session_messages, separate from the

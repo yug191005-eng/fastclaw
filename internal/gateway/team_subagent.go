@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -9,7 +11,9 @@ import (
 	"github.com/fastclaw-ai/fastclaw/internal/agent/tools"
 	"github.com/fastclaw-ai/fastclaw/internal/bus"
 	"github.com/fastclaw-ai/fastclaw/internal/config"
+	"github.com/fastclaw-ai/fastclaw/internal/store"
 	"github.com/fastclaw-ai/fastclaw/internal/teamctx"
+	"github.com/fastclaw-ai/fastclaw/internal/teamflow"
 )
 
 const teamWorkerTimeout = 5 * time.Minute
@@ -18,8 +22,9 @@ const teamWorkerTimeout = 5 * time.Minute
 // Manager→Team Leader and Team Leader→Worker. Authorization comes from a
 // trusted teamctx.Scope installed by the Team Room handler, never model args.
 type teamSubAgentSpawner struct {
-	agents *agent.Manager
-	userID string
+	agents    *agent.Manager
+	userID    string
+	flowStore store.Store
 }
 
 func (s *teamSubAgentSpawner) SpawnSubAgent(ctx context.Context, agentID string, msg bus.InboundMessage) (string, error) {
@@ -33,49 +38,67 @@ func (s *teamSubAgentSpawner) SpawnSubAgent(ctx context.Context, agentID string,
 	}
 	targetRole, allowed := scope.AllowDelegation(callerAgentID, agentID)
 	if !allowed {
-		return "", fmt.Errorf("delegation %q → %q is outside this team's Manager→Leader→Worker topology or budget", callerAgentID, agentID)
+		return "", fmt.Errorf("delegation %q → %q is outside this team's Manager→Leader→Worker topology", callerAgentID, agentID)
 	}
+	if err := s.rejectSynchronousDurableWorker(ctx, scope, callerAgentID, agentID); err != nil {
+		return "", err
+	}
+	return s.runTeamAgent(ctx, scope, callerAgentID, agentID, targetRole, msg.Text, msg.ChatID)
+}
+
+func (s *teamSubAgentSpawner) rejectSynchronousDurableWorker(ctx context.Context, scope *teamctx.Scope, callerAgentID, targetAgentID string) error {
+	if s.flowStore == nil || callerAgentID != scope.LeaderID() {
+		return nil
+	}
+	if _, isWorker := scope.WorkerAgentIDs[targetAgentID]; !isWorker {
+		return nil
+	}
+	projects, err := s.flowStore.ListTeamProjects(ctx, scope.UserID, scope.TeamID)
+	if err != nil {
+		return fmt.Errorf("cannot verify durable Team tasks before synchronous delegation: %w", err)
+	}
+	for _, project := range projects {
+		if project.Status == teamflow.ProjectCompleted || project.Status == teamflow.ProjectCancelled {
+			continue
+		}
+		tasks, err := s.flowStore.ListTeamTasks(ctx, scope.UserID, project.ID)
+		if err != nil {
+			return fmt.Errorf("cannot verify durable Team tasks before synchronous delegation: %w", err)
+		}
+		for _, task := range tasks {
+			if task.AssignedAgentID == targetAgentID && task.Status != teamflow.TaskAccepted {
+				return fmt.Errorf("Worker %q has unaccepted durable task %q in project %q; use task_flow and let the Outbox Dispatcher deliver it", targetAgentID, task.ID, project.ID)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *teamSubAgentSpawner) runTeamAgent(ctx context.Context, scope *teamctx.Scope, callerAgentID, agentID, targetRole, task, dispatchID string) (string, error) {
 	target := s.agents.AgentByID(agentID)
 	if target == nil {
 		return "", fmt.Errorf("team %s %q is not available", targetRole, agentID)
 	}
-
-	// The deadline starts before HandleMessage enters the Agent-wide gate,
-	// so queueing behind another Web/IM/Team turn counts toward the same
-	// five-minute budget and cancellation is honored while waiting.
 	targetCtx, cancel := context.WithTimeout(ctx, teamWorkerTimeout)
 	defer cancel()
 	eventPrefix := "team_" + targetRole
 	agent.EmitExternalEvent(ctx, agent.ChatEvent{Type: eventPrefix + "_started", Data: map[string]any{
-		"teamId": scope.TeamID, "roomId": scope.RoomID, "agentId": agentID, "task": msg.Text,
+		"teamId": scope.TeamID, "roomId": scope.RoomID, "agentId": agentID, "task": task,
 	}})
-
-	// Hide the parent's stream from the delegated Agent while preserving a
-	// sealed route for explicit Leader/Worker lifecycle events. This lets a
-	// delegated Leader report nested Worker progress without interleaving
-	// either delegated Agent's raw token/tool stream with the Manager.
 	targetCtx = agent.ContextWithExternalEvents(targetCtx, ctx)
 	targetCtx = agent.ContextWithStream(targetCtx, nil, nil, nil, "", "", "")
 	targetCtx = agent.ContextWithChatEvents(targetCtx, nil)
+	chatID := "team-" + scope.TeamID + "-room-" + scope.RoomID + "-" + targetRole + "-" + agentID
+	if dispatchID != "" {
+		sum := sha256.Sum256([]byte(scope.UserID + "\x00" + scope.TeamID + "\x00" + targetRole + "\x00" + agentID + "\x00" + dispatchID))
+		chatID += "-workflow-" + hex.EncodeToString(sum[:12])
+	}
 	targetMsg := bus.InboundMessage{
-		Channel:     "web-team",
-		AccountID:   scope.TeamID,
-		ChatID:      "team-" + scope.TeamID + "-room-" + scope.RoomID + "-" + targetRole + "-" + agentID,
-		UserID:      scope.UserID,
-		OwnerUserID: scope.UserID,
-		AgentID:     agentID,
-		Text:        msg.Text,
-		PeerKind:    "dm",
-		SenderName:  callerAgentID,
-		Source:      bus.SourceSubAgent,
+		Channel: "web-team", AccountID: scope.TeamID, ChatID: chatID,
+		UserID: scope.UserID, OwnerUserID: scope.UserID, AgentID: agentID,
+		Text: task, PeerKind: "dm", SenderName: callerAgentID, Source: bus.SourceSubAgent,
 	}
-	if targetRole == "leader" && scope.LeaderInstructions != "" {
-		targetCtx = agent.ContextWithRuntimeInstructions(targetCtx, scope.LeaderInstructions)
-	} else {
-		// A Worker inherits the Leader's cancellation and Team scope, but
-		// never the Leader's management instructions.
-		targetCtx = agent.ContextWithRuntimeInstructions(targetCtx, "")
-	}
+	targetCtx = agent.ContextWithRuntimeInstructions(targetCtx, scope.Instruction(agentID))
 	result := target.HandleMessage(targetCtx, targetMsg)
 	if err := targetCtx.Err(); err != nil {
 		agent.EmitExternalEvent(ctx, agent.ChatEvent{Type: eventPrefix + "_failed", Data: map[string]any{
@@ -93,11 +116,14 @@ var _ tools.SubAgentSpawner = (*teamSubAgentSpawner)(nil)
 
 // wireTeamSubagents exposes spawn_subagent to configured Managers and Team
 // Leaders. Per-call teamctx checks enforce the exact edge and allowlist.
-func wireTeamSubagents(cfg *config.Config, agents *agent.Manager, userID string) {
+func wireTeamSubagents(cfg *config.Config, agents *agent.Manager, userID string, flowStores ...store.Store) {
 	if cfg == nil || agents == nil || len(cfg.Teams) == 0 {
 		return
 	}
-	spawner := &teamSubAgentSpawner{agents: agents, userID: userID}
+	spawner := NewLocalTransport(agents, userID)
+	if len(flowStores) > 0 {
+		spawner.spawner.flowStore = flowStores[0]
+	}
 	wired := map[string]bool{}
 	for _, team := range cfg.Teams {
 		managerID := team.ManagerID()

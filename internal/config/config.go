@@ -653,7 +653,6 @@ type TeamEntry struct {
 	ManagerAgentID string   `json:"managerAgentId,omitempty"`
 	LeaderAgentID  string   `json:"leaderAgentId,omitempty"`
 	WorkerAgentIDs []string `json:"workerAgentIds,omitempty"`
-	MaxDelegations int      `json:"maxDelegations,omitempty"`
 
 	// Legacy IM-group routing fields. They remain readable so existing
 	// teams config keeps working; ManagerID/WorkerIDs below normalize both

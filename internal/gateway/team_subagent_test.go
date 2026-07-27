@@ -47,7 +47,7 @@ func TestTeamSubAgentSpawnerEnforcesTrustedScope(t *testing.T) {
 	scope := &teamctx.Scope{
 		UserID: "u1", TeamID: "team1", RoomID: "main",
 		ManagerAgentID: "manager", LeaderAgentID: "leader",
-		WorkerAgentIDs: map[string]struct{}{"worker": {}}, MaxDelegations: 3,
+		WorkerAgentIDs: map[string]struct{}{"worker": {}},
 	}
 	ctx := teamctx.WithScope(context.Background(), scope)
 	if got, err := spawner.SpawnSubAgent(ctx, "leader", msg); err != nil || got != "worker result" {
@@ -190,13 +190,13 @@ func TestManagerLeaderWorkerCollaborationEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{Teams: map[string]config.TeamEntry{
-		"team1": {ManagerAgentID: "manager", LeaderAgentID: "leader", WorkerAgentIDs: []string{"worker"}, MaxDelegations: 3},
+		"team1": {ManagerAgentID: "manager", LeaderAgentID: "leader", WorkerAgentIDs: []string{"worker"}},
 	}}
 	wireTeamSubagents(cfg, mgr, "u1")
 	scope := &teamctx.Scope{
 		UserID: "u1", TeamID: "team1", RoomID: "main",
 		ManagerAgentID: "manager", LeaderAgentID: "leader",
-		WorkerAgentIDs: map[string]struct{}{"worker": {}}, MaxDelegations: 3,
+		WorkerAgentIDs:     map[string]struct{}{"worker": {}},
 		LeaderInstructions: "# Trusted AgentTeam Runtime Contract\n\nTeam Leader instructions",
 	}
 	events := make(chan agent.ChatEvent, 32)

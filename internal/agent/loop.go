@@ -641,6 +641,12 @@ func (a *Agent) SetSubAgentSpawner(spawner tools.SubAgentSpawner) {
 	tools.RegisterSubAgent(a.registry, spawner, a.name)
 }
 
+// SetTeamFlowExecutor exposes durable ProjectFlow/TaskFlow tools. The executor
+// performs per-call authorization from the trusted Team Room scope.
+func (a *Agent) SetTeamFlowExecutor(executor tools.TeamFlowExecutor) {
+	tools.RegisterTeamFlow(a.registry, executor, a.name)
+}
+
 // ToolRegistry returns the agent's tool registry for external registration.
 func (a *Agent) ToolRegistry() *tools.Registry {
 	return a.registry

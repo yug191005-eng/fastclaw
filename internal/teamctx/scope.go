@@ -5,7 +5,14 @@ package teamctx
 
 import (
 	"context"
-	"sync"
+)
+
+type Role string
+
+const (
+	RoleManager Role = "manager"
+	RoleLeader  Role = "leader"
+	RoleWorker  Role = "worker"
 )
 
 // Scope describes one trusted Manager→Team Leader→Workers Team Room turn.
@@ -16,14 +23,35 @@ type Scope struct {
 	ManagerAgentID string
 	LeaderAgentID  string
 	WorkerAgentIDs map[string]struct{}
-	MaxDelegations int
-	// LeaderInstructions is server-generated system context passed only
-	// when the Manager delegates to the Team Leader.
-	LeaderInstructions string
+	// ManagerInstructions and LeaderInstructions are server-generated system
+	// context. They are selected by target identity, never by model input.
+	ManagerInstructions string
+	LeaderInstructions  string
+}
 
-	mu          sync.Mutex
-	delegations int
-	leaderUsed  bool
+// Instruction returns the server-generated runtime contract for agentID.
+// Workers intentionally receive no coordinator contract.
+func (s *Scope) Instruction(agentID string) string {
+	if s == nil {
+		return ""
+	}
+	if agentID == s.ManagerAgentID {
+		return s.ManagerInstructions
+	}
+	if agentID == s.LeaderID() {
+		return s.LeaderInstructions
+	}
+	return ""
+}
+
+func (s *Scope) LeaderInstruction(agentID string) string {
+	if s == nil {
+		return ""
+	}
+	if agentID == s.LeaderID() {
+		return s.LeaderInstructions
+	}
+	return ""
 }
 
 // LeaderID falls back to ManagerAgentID only for legacy two-level Teams.
@@ -35,6 +63,31 @@ func (s *Scope) LeaderID() string {
 		return s.LeaderAgentID
 	}
 	return s.ManagerAgentID
+}
+
+// RoleOf resolves an Agent's role from this trusted turn scope. The Manager
+// wins when a legacy two-level Team uses the same Agent as Manager and Leader;
+// callers that need the legacy coordinator union can additionally compare
+// against LeaderID.
+func (s *Scope) RoleOf(agentID string) (Role, bool) {
+	if s == nil || agentID == "" {
+		return "", false
+	}
+	if agentID == s.ManagerAgentID {
+		return RoleManager, true
+	}
+	if agentID == s.LeaderID() {
+		return RoleLeader, true
+	}
+	if _, ok := s.WorkerAgentIDs[agentID]; ok {
+		return RoleWorker, true
+	}
+	return "", false
+}
+
+func (s *Scope) ContainsAgent(agentID string) bool {
+	_, ok := s.RoleOf(agentID)
+	return ok
 }
 
 // DelegationRole enforces the organizational boundary. In three-level Teams,
@@ -61,8 +114,9 @@ func (s *Scope) DelegationRole(caller, target string) (string, bool) {
 	return "", false
 }
 
-// AllowDelegation atomically consumes one delegation slot after validating
-// the caller-to-target organizational edge.
+// AllowDelegation validates the caller-to-target organizational edge. Team
+// coordination is state/event driven; invocation counts are not Team policy.
+// The Agent runtime's tool-iteration and wall-time limits remain the safety cap.
 func (s *Scope) AllowDelegation(caller, target string) (string, bool) {
 	if s == nil || target == "" {
 		return "", false
@@ -71,23 +125,6 @@ func (s *Scope) AllowDelegation(caller, target string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if role == "leader" {
-		if s.leaderUsed {
-			return "", false
-		}
-		s.leaderUsed = true
-		return role, true
-	}
-	limit := s.MaxDelegations
-	if limit <= 0 {
-		limit = 8
-	}
-	if s.delegations >= limit {
-		return "", false
-	}
-	s.delegations++
 	return role, true
 }
 

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/fastclaw-ai/fastclaw/internal/auth"
+	"github.com/fastclaw-ai/fastclaw/internal/config"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
 	"github.com/fastclaw-ai/fastclaw/internal/users"
 )
@@ -31,7 +32,7 @@ func TestTeamCRUDPersistsOwnerScopedTopology(t *testing.T) {
 	}
 	ident := auth.Identity{UserID: owner.ID, Role: users.RoleUser, AuthMethod: "session"}
 
-	createBody := `{"name":"Product Team","description":"MVP team","managerAgentId":"agt_manager","leaderAgentId":"agt_leader","workerAgentIds":["agt_worker_a","agt_worker_b"],"maxDelegations":4}`
+	createBody := `{"name":"Product Team","description":"MVP team","managerAgentId":"agt_manager","leaderAgentId":"agt_leader","workerAgentIds":["agt_worker_a","agt_worker_b"]}`
 	createRR := httptest.NewRecorder()
 	s.handleCreateTeam(createRR, teamHandlerRequest(http.MethodPost, "/api/teams", createBody, ident, ""))
 	if createRR.Code != http.StatusCreated {
@@ -57,7 +58,7 @@ func TestTeamCRUDPersistsOwnerScopedTopology(t *testing.T) {
 		t.Fatalf("list status=%d body=%s", listRR.Code, listRR.Body.String())
 	}
 
-	updateBody := `{"name":"Product Delivery","managerAgentId":"agt_manager","leaderAgentId":"agt_leader","workerAgentIds":["agt_worker_b"],"maxDelegations":2}`
+	updateBody := `{"name":"Product Delivery","managerAgentId":"agt_manager","leaderAgentId":"agt_leader","workerAgentIds":["agt_worker_b"]}`
 	updateRR := httptest.NewRecorder()
 	s.handleUpdateTeam(updateRR, teamHandlerRequest(http.MethodPut, "/api/teams/"+created.ID, updateBody, ident, created.ID))
 	if updateRR.Code != http.StatusOK {
@@ -112,6 +113,31 @@ func TestTeamRejectsCrossOwnerAndAgentAPIKey(t *testing.T) {
 	}
 }
 
+func TestOrganizationUsesOneManagerAndOneLeaderPerTeam(t *testing.T) {
+	teams := map[string]config.TeamEntry{
+		"macro": {
+			ManagerAgentID: "manager", LeaderAgentID: "macro-leader",
+			WorkerAgentIDs: []string{"macro-worker"},
+		},
+	}
+	equity := config.TeamEntry{
+		ManagerAgentID: "manager", LeaderAgentID: "equity-leader",
+		WorkerAgentIDs: []string{"equity-worker"},
+	}
+	if err := validateOrganizationTopology(teams, equity, ""); err != nil {
+		t.Fatalf("valid organization topology: %v", err)
+	}
+	equity.ManagerAgentID = "other-manager"
+	if err := validateOrganizationTopology(teams, equity, ""); err == nil {
+		t.Fatal("expected second global Manager to be rejected")
+	}
+	equity.ManagerAgentID = "manager"
+	equity.WorkerAgentIDs = []string{"macro-worker"}
+	if err := validateOrganizationTopology(teams, equity, ""); err == nil {
+		t.Fatal("expected Agent membership in two Teams to be rejected")
+	}
+}
+
 func TestTeamValidationRejectsManagerAsOnlyWorker(t *testing.T) {
 	ctx := context.Background()
 	s, st, accts := newSkillInstallAuthServer(t, ctx)
@@ -161,7 +187,10 @@ func TestConcurrentTeamCreatesDoNotLoseSiblingWrite(t *testing.T) {
 	owner := createSkillInstallTestUser(t, ctx, accts, "team-concurrent-owner", users.RoleUser)
 	for _, ag := range []store.AgentRecord{
 		{ID: "agt_concurrent_manager", UserID: owner.ID, Name: "Manager"},
-		{ID: "agt_concurrent_worker", UserID: owner.ID, Name: "Worker"},
+		{ID: "agt_concurrent_leader_a", UserID: owner.ID, Name: "Leader A"},
+		{ID: "agt_concurrent_worker_a", UserID: owner.ID, Name: "Worker A"},
+		{ID: "agt_concurrent_leader_b", UserID: owner.ID, Name: "Leader B"},
+		{ID: "agt_concurrent_worker_b", UserID: owner.ID, Name: "Worker B"},
 	} {
 		rec := ag
 		if err := st.SaveAgent(ctx, &rec); err != nil {
@@ -171,12 +200,15 @@ func TestConcurrentTeamCreatesDoNotLoseSiblingWrite(t *testing.T) {
 	ident := auth.Identity{UserID: owner.ID, Role: users.RoleUser, AuthMethod: "session"}
 	start := make(chan struct{})
 	results := make(chan *httptest.ResponseRecorder, 2)
-	for _, name := range []string{"Concurrent A", "Concurrent B"} {
-		name := name
+	for index, name := range []string{"Concurrent A", "Concurrent B"} {
+		index, name := index, name
 		go func() {
 			<-start
+			suffix := []string{"a", "b"}[index]
 			body, _ := json.Marshal(teamWriteRequest{
-				Name: name, ManagerAgentID: "agt_concurrent_manager", WorkerAgentIDs: []string{"agt_concurrent_worker"},
+				Name: name, ManagerAgentID: "agt_concurrent_manager",
+				LeaderAgentID:  "agt_concurrent_leader_" + suffix,
+				WorkerAgentIDs: []string{"agt_concurrent_worker_" + suffix},
 			})
 			rr := httptest.NewRecorder()
 			s.handleCreateTeam(rr, teamHandlerRequest(http.MethodPost, "/api/teams", string(body), ident, ""))
@@ -284,5 +316,94 @@ func TestTeamStreamProtocolErrorStillTerminatesWithDone(t *testing.T) {
 	doneAt := strings.Index(body, `"type":"done"`)
 	if errorAt < 0 || doneAt <= errorAt {
 		t.Fatalf("stream must emit error then terminal done, body=%q", body)
+	}
+}
+
+func TestTeamMutationProtectsActiveWorkflowTopology(t *testing.T) {
+	ctx := context.Background()
+	s, st, accts := newSkillInstallAuthServer(t, ctx)
+	owner := createSkillInstallTestUser(t, ctx, accts, "team-flow-guard-owner", users.RoleUser)
+	for _, ag := range []store.AgentRecord{
+		{ID: "guard_manager", UserID: owner.ID, Name: "Manager"},
+		{ID: "guard_leader", UserID: owner.ID, Name: "Leader"},
+		{ID: "guard_leader_2", UserID: owner.ID, Name: "Leader 2"},
+		{ID: "guard_worker_a", UserID: owner.ID, Name: "Worker A"},
+		{ID: "guard_worker_b", UserID: owner.ID, Name: "Worker B"},
+	} {
+		rec := ag
+		if err := st.SaveAgent(ctx, &rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ident := auth.Identity{UserID: owner.ID, Role: users.RoleUser, AuthMethod: "session"}
+	createBody := `{"name":"Guarded Team","managerAgentId":"guard_manager","leaderAgentId":"guard_leader","workerAgentIds":["guard_worker_a","guard_worker_b"]}`
+	createRR := httptest.NewRecorder()
+	s.handleCreateTeam(createRR, teamHandlerRequest(http.MethodPost, "/api/teams", createBody, ident, ""))
+	if createRR.Code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", createRR.Code, createRR.Body.String())
+	}
+	var created teamView
+	if err := json.Unmarshal(createRR.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	event := func(key, eventType string) store.TeamTransitionEvent {
+		return store.TeamTransitionEvent{ActorAgentID: "guard_leader", EventType: eventType, Payload: []byte(`{}`), Destination: "local", IdempotencyKey: key}
+	}
+	project := &store.TeamProjectRecord{ID: "guard-project", UserID: owner.ID, TeamID: created.ID, RequesterID: "guard_manager", Mode: "DAG", Goal: "ship"}
+	if err := st.CreateTeamProject(ctx, project, event("guard:project", "project_created")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.TransitionTeamProject(ctx, store.TeamProjectTransition{
+		UserID: owner.ID, ProjectID: project.ID, ExpectedStatus: "draft", ExpectedVersion: 1,
+		NewStatus: "active", Event: event("guard:active", "project_active"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task := &store.TeamTaskRecord{ID: "guard-task", UserID: owner.ID, ProjectID: project.ID, Specification: "work"}
+	if err := st.CreateTeamTask(ctx, task, event("guard:task", "task_created")); err != nil {
+		t.Fatal(err)
+	}
+	workerA := "guard_worker_a"
+	for _, transition := range []store.TeamTaskTransition{
+		{UserID: owner.ID, ProjectID: project.ID, TaskID: task.ID, ExpectedStatus: "pending", ExpectedVersion: 1, NewStatus: "ready", Event: event("guard:ready", "task_ready")},
+		{UserID: owner.ID, ProjectID: project.ID, TaskID: task.ID, ExpectedStatus: "ready", ExpectedVersion: 2, NewStatus: "delegated", AssignedAgentID: &workerA, IncrementAttempt: true, Event: event("guard:delegated", "task_delegated")},
+	} {
+		if _, err := st.TransitionTeamTask(ctx, transition); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update := func(body string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		s.handleUpdateTeam(rr, teamHandlerRequest(http.MethodPut, "/api/teams/"+created.ID, body, ident, created.ID))
+		return rr
+	}
+	changeLeader := `{"name":"Guarded Team","managerAgentId":"guard_manager","leaderAgentId":"guard_leader_2","workerAgentIds":["guard_worker_a","guard_worker_b"]}`
+	if rr := update(changeLeader); rr.Code != http.StatusConflict {
+		t.Fatalf("change leader status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	removeAssigned := `{"name":"Guarded Team","managerAgentId":"guard_manager","leaderAgentId":"guard_leader","workerAgentIds":["guard_worker_b"]}`
+	if rr := update(removeAssigned); rr.Code != http.StatusConflict {
+		t.Fatalf("remove assigned Worker status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	removeUnassigned := `{"name":"Guarded Team","managerAgentId":"guard_manager","leaderAgentId":"guard_leader","workerAgentIds":["guard_worker_a"]}`
+	if rr := update(removeUnassigned); rr.Code != http.StatusOK {
+		t.Fatalf("remove unassigned Worker status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	deleteTeam := func() *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		s.handleDeleteTeam(rr, teamHandlerRequest(http.MethodDelete, "/api/teams/"+created.ID, "", ident, created.ID))
+		return rr
+	}
+	if rr := deleteTeam(); rr.Code != http.StatusConflict {
+		t.Fatalf("delete active Team status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if _, err := st.TransitionTeamProject(ctx, store.TeamProjectTransition{
+		UserID: owner.ID, ProjectID: project.ID, ExpectedStatus: "active", ExpectedVersion: 2,
+		NewStatus: "cancelled", Event: event("guard:cancelled", "project_cancelled"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rr := deleteTeam(); rr.Code != http.StatusOK {
+		t.Fatalf("delete terminal Team status=%d body=%s", rr.Code, rr.Body.String())
 	}
 }

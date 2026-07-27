@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"sort"
@@ -17,23 +18,22 @@ import (
 	"github.com/fastclaw-ai/fastclaw/internal/creator"
 	"github.com/fastclaw-ai/fastclaw/internal/scope"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
+	"github.com/fastclaw-ai/fastclaw/internal/teamflow"
 	"github.com/fastclaw-ai/fastclaw/internal/users"
 )
 
 const (
-	maxTeamWorkers     = 8
-	defaultTeamRoomID  = "main"
-	teamConfigNS       = "teams"
-	defaultDelegations = 8
+	maxTeamWorkers    = 8
+	defaultTeamRoomID = "main"
+	teamConfigNS      = "teams"
 )
 
 type teamWriteRequest struct {
 	Name           string   `json:"name"`
 	Description    string   `json:"description,omitempty"`
 	ManagerAgentID string   `json:"managerAgentId"`
-	LeaderAgentID  string   `json:"leaderAgentId,omitempty"`
+	LeaderAgentID  string   `json:"leaderAgentId"`
 	WorkerAgentIDs []string `json:"workerAgentIds"`
-	MaxDelegations int      `json:"maxDelegations,omitempty"`
 }
 
 type teamAgentView struct {
@@ -48,7 +48,6 @@ type teamView struct {
 	LeaderAgentID  string          `json:"leaderAgentId"`
 	ManagerAgentID string          `json:"managerAgentId"`
 	WorkerAgentIDs []string        `json:"workerAgentIds"`
-	MaxDelegations int             `json:"maxDelegations"`
 	Leader         teamAgentView   `json:"leader"`
 	Manager        teamAgentView   `json:"manager"`
 	Workers        []teamAgentView `json:"workers"`
@@ -127,6 +126,10 @@ func (s *Server) handleCreateTeam(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	if err := validateOrganizationTopology(teams, team, ""); err != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	for _, existing := range teams {
 		if strings.EqualFold(existing.Name, team.Name) {
 			jsonResponse(w, http.StatusConflict, map[string]any{"error": "a team with that name already exists"})
@@ -161,10 +164,16 @@ func (s *Server) handleUpdateTeam(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	if _, found := teams[id]; !found {
+	oldTeam, found := teams[id]
+	if !found {
 		jsonResponse(w, http.StatusNotFound, map[string]any{"error": "team not found"})
 		return
 	}
+	if !s.tryAcquireTeamRun(uid, id) {
+		jsonResponse(w, http.StatusConflict, map[string]any{"error": "this Team has an active run", "code": "team_run_active"})
+		return
+	}
+	defer s.releaseTeamRun(uid, id)
 	var req teamWriteRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "invalid request: " + err.Error()})
@@ -175,11 +184,19 @@ func (s *Server) handleUpdateTeam(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	if err := validateOrganizationTopology(teams, team, id); err != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
 	for otherID, existing := range teams {
 		if otherID != id && strings.EqualFold(existing.Name, team.Name) {
 			jsonResponse(w, http.StatusConflict, map[string]any{"error": "a team with that name already exists"})
 			return
 		}
+	}
+	if err := s.validateTeamFlowMutation(r.Context(), uid, id, oldTeam, &team); err != nil {
+		jsonResponse(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "team_flow_active"})
+		return
 	}
 	teams[id] = team
 	if err := s.saveOwnedTeams(r.Context(), uid, teams); err != nil {
@@ -204,8 +221,18 @@ func (s *Server) handleDeleteTeam(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	if _, found := teams[id]; !found {
+	oldTeam, found := teams[id]
+	if !found {
 		jsonResponse(w, http.StatusNotFound, map[string]any{"error": "team not found"})
+		return
+	}
+	if !s.tryAcquireTeamRun(uid, id) {
+		jsonResponse(w, http.StatusConflict, map[string]any{"error": "this Team has an active run", "code": "team_run_active"})
+		return
+	}
+	defer s.releaseTeamRun(uid, id)
+	if err := s.validateTeamFlowMutation(r.Context(), uid, id, oldTeam, nil); err != nil {
+		jsonResponse(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "team_flow_active"})
 		return
 	}
 	delete(teams, id)
@@ -289,11 +316,10 @@ func (s *Server) validateTeam(ctx context.Context, uid string, req teamWriteRequ
 	if managerID == "" {
 		return config.TeamEntry{}, errors.New("managerAgentId is required")
 	}
-	// Compatibility for pre-three-layer clients: their Manager remains the
-	// coordinator. New clients always send a distinct Leader.
 	if leaderID == "" {
-		leaderID = managerID
-	} else if leaderID == managerID {
+		return config.TeamEntry{}, errors.New("leaderAgentId is required")
+	}
+	if leaderID == managerID {
 		return config.TeamEntry{}, errors.New("leaderAgentId must be different from managerAgentId")
 	}
 	if name == "" {
@@ -306,8 +332,11 @@ func (s *Server) validateTeam(ctx context.Context, uid string, req teamWriteRequ
 	workers := make([]string, 0, len(req.WorkerAgentIDs))
 	for _, raw := range req.WorkerAgentIDs {
 		id := strings.TrimSpace(raw)
-		if id == "" || seen[id] {
+		if id == "" {
 			continue
+		}
+		if seen[id] {
+			return config.TeamEntry{}, errors.New("Manager, Team Leader, and Workers must all be distinct")
 		}
 		seen[id] = true
 		workers = append(workers, id)
@@ -318,10 +347,7 @@ func (s *Server) validateTeam(ctx context.Context, uid string, req teamWriteRequ
 	if len(workers) > maxTeamWorkers {
 		return config.TeamEntry{}, errors.New("a team can have at most 8 Workers")
 	}
-	memberIDs := []string{managerID}
-	if leaderID != managerID {
-		memberIDs = append(memberIDs, leaderID)
-	}
+	memberIDs := []string{managerID, leaderID}
 	memberIDs = append(memberIDs, workers...)
 	for _, id := range memberIDs {
 		rec, err := s.dataStore.GetAgent(ctx, id)
@@ -335,20 +361,40 @@ func (s *Server) validateTeam(ctx context.Context, uid string, req teamWriteRequ
 			return config.TeamEntry{}, errors.New("the built-in Agent Creator cannot be used as a Team member")
 		}
 	}
-	maxDelegations := req.MaxDelegations
-	if maxDelegations == 0 {
-		maxDelegations = defaultDelegations
-	}
-	if maxDelegations < 1 || maxDelegations > 16 {
-		return config.TeamEntry{}, errors.New("maxDelegations must be between 1 and 16")
-	}
 	members := append([]string(nil), memberIDs...)
 	return config.TeamEntry{
 		Name: name, Description: strings.TrimSpace(req.Description),
 		ManagerAgentID: managerID, LeaderAgentID: leaderID,
-		WorkerAgentIDs: workers, MaxDelegations: maxDelegations,
-		Agents: members, DefaultAgent: managerID, GroupBehavior: "mention-only",
+		WorkerAgentIDs: workers,
+		Agents:         members, DefaultAgent: managerID, GroupBehavior: "mention-only",
 	}, nil
+}
+
+// validateOrganizationTopology enforces the AgentTeams resource boundary:
+// one global Manager owns many Teams, and every non-Manager Agent belongs to
+// exactly one Team as either its Leader or one of its Workers.
+func validateOrganizationTopology(teams map[string]config.TeamEntry, candidate config.TeamEntry, excludeID string) error {
+	managerID := candidate.ManagerID()
+	assigned := map[string]string{}
+	for teamID, existing := range teams {
+		if teamID == excludeID {
+			continue
+		}
+		if existing.ManagerID() != managerID {
+			return errors.New("all Teams must share the same global Manager")
+		}
+		for _, id := range append([]string{existing.LeaderID()}, existing.WorkerIDs()...) {
+			if id != "" {
+				assigned[id] = teamID
+			}
+		}
+	}
+	for _, id := range append([]string{candidate.LeaderID()}, candidate.WorkerIDs()...) {
+		if teamID, used := assigned[id]; used {
+			return errors.New("Agent " + id + " already belongs to Team " + teamID)
+		}
+	}
+	return nil
 }
 
 func (s *Server) loadOwnedTeams(ctx context.Context, uid string) (map[string]config.TeamEntry, error) {
@@ -407,16 +453,12 @@ func (s *Server) buildTeamView(ctx context.Context, uid, id string, team config.
 		workerIDs = append(workerIDs, workerID)
 		workers = append(workers, teamAgentView{ID: workerID, Name: rec.Name})
 	}
-	maxDelegations := team.MaxDelegations
-	if maxDelegations == 0 {
-		maxDelegations = defaultDelegations
-	}
 	return teamView{
 		ID: id, Name: defaultIfEmpty(team.Name, id), Description: team.Description,
 		ManagerAgentID: managerID, LeaderAgentID: leaderID,
-		WorkerAgentIDs: workerIDs, MaxDelegations: maxDelegations,
-		Leader:  teamAgentView{ID: leaderID, Name: leader.Name},
-		Manager: teamAgentView{ID: managerID, Name: manager.Name}, Workers: workers,
+		WorkerAgentIDs: workerIDs,
+		Leader:         teamAgentView{ID: leaderID, Name: leader.Name},
+		Manager:        teamAgentView{ID: managerID, Name: manager.Name}, Workers: workers,
 		RoomID: defaultTeamRoomID, RoomSessionID: teamRoomSessionID(id),
 	}, nil
 }
@@ -464,4 +506,56 @@ func lightweightTeamsAvailable() bool {
 	}
 	replicas, err := strconv.Atoi(raw)
 	return err == nil && replicas == 1
+}
+
+// validateTeamFlowMutation prevents configuration changes from orphaning
+// durable workflow state or making pending Outbox deliveries permanently
+// unroutable. A nil replacement means the Team is being deleted.
+func (s *Server) validateTeamFlowMutation(ctx context.Context, userID, teamID string, current config.TeamEntry, replacement *config.TeamEntry) error {
+	if s.dataStore == nil {
+		return errors.New("Team workflow store is unavailable")
+	}
+	projects, err := s.dataStore.ListTeamProjects(ctx, userID, teamID)
+	if err != nil {
+		return fmt.Errorf("inspect Team projects: %w", err)
+	}
+	removedWorkers := map[string]struct{}{}
+	if replacement != nil {
+		kept := map[string]struct{}{}
+		for _, workerID := range replacement.WorkerIDs() {
+			kept[workerID] = struct{}{}
+		}
+		for _, workerID := range current.WorkerIDs() {
+			if _, ok := kept[workerID]; !ok {
+				removedWorkers[workerID] = struct{}{}
+			}
+		}
+	}
+	for _, project := range projects {
+		if project.Status == teamflow.ProjectCompleted || project.Status == teamflow.ProjectCancelled {
+			continue
+		}
+		if replacement == nil {
+			return fmt.Errorf("Team %q cannot be deleted while project %q is %s; complete or cancel it first", teamID, project.ID, project.Status)
+		}
+		if current.ManagerID() != replacement.ManagerID() || current.LeaderID() != replacement.LeaderID() {
+			return fmt.Errorf("Team coordinators cannot change while project %q is %s", project.ID, project.Status)
+		}
+		if len(removedWorkers) == 0 {
+			continue
+		}
+		tasks, err := s.dataStore.ListTeamTasks(ctx, userID, project.ID)
+		if err != nil {
+			return fmt.Errorf("inspect project %q tasks: %w", project.ID, err)
+		}
+		for _, task := range tasks {
+			if task.Status == teamflow.TaskAccepted {
+				continue
+			}
+			if _, removed := removedWorkers[task.AssignedAgentID]; removed {
+				return fmt.Errorf("Worker %q cannot be removed while assigned to non-terminal task %q in project %q", task.AssignedAgentID, task.ID, project.ID)
+			}
+		}
+	}
+	return nil
 }

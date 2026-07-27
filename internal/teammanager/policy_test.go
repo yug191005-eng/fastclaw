@@ -6,7 +6,7 @@ func TestRuntimeParamsPreserveManagerLeaderBoundary(t *testing.T) {
 	params := RuntimeParams(Context{
 		TeamID: "team-1", TeamName: "Delivery",
 		ManagerID: "manager", ManagerName: "Chief",
-		LeaderID: "leader", LeaderName: "Tech Lead", MaxDelegation: 5,
+		LeaderID: "leader", LeaderName: "Tech Lead",
 	})
 	if params["role"] != "manager" {
 		t.Fatalf("role = %#v", params["role"])
@@ -15,7 +15,7 @@ func TestRuntimeParamsPreserveManagerLeaderBoundary(t *testing.T) {
 	if !ok || leader["agentId"] != "leader" {
 		t.Fatalf("teamLeader = %#v", params["teamLeader"])
 	}
-	if got := params["workerDelegationBudget"]; got != 5 {
-		t.Fatalf("workerDelegationBudget = %#v", got)
+	if _, exists := params["workerDelegationBudget"]; exists {
+		t.Fatal("Team policy should not expose an invocation counter")
 	}
 }

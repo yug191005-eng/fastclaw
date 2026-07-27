@@ -801,9 +801,13 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 	}
 
 	// Team Managers and Leaders get the cross-Agent spawn_subagent tool.
-	// Trusted runtime scope enforces the exact Manager→Leader→Worker edge,
-	// so neither coordinator can use it from an ordinary chat.
-	wireTeamSubagents(cfg, agentMgr, userID)
+	// Trusted runtime scope enforces the exact Manager→Leader→Worker edge;
+	// the Store guard prevents synchronous execution of durable Worker tasks.
+	wireTeamSubagents(cfg, agentMgr, userID, st)
+
+	// Every Team member gets the durable flow tools; the trusted per-turn
+	// scope dynamically restricts Manager, Leader, and Worker operations.
+	wireTeamFlowTools(cfg, agentMgr, st, userID)
 
 	// Wire hook plugins onto each agent's HookRegistry. Per-agent
 	// enable comes from the configs row at (scope=agent, agent_id=X,
