@@ -2033,9 +2033,11 @@ export interface AgentTeam {
   id: string;
   name: string;
   description?: string;
+  leaderAgentId: string;
   managerAgentId: string;
   workerAgentIds: string[];
   maxDelegations: number;
+  leader: TeamAgent;
   manager: TeamAgent;
   workers: TeamAgent[];
   roomId: string;
@@ -2046,6 +2048,7 @@ export interface TeamWriteInput {
   name: string;
   description?: string;
   managerAgentId: string;
+  leaderAgentId: string;
   workerAgentIds: string[];
   maxDelegations?: number;
 }
@@ -2057,6 +2060,9 @@ export interface TeamRoomSnapshot {
 
 export interface TeamRoomEvent extends Omit<ChatStreamEvent, "type" | "data"> {
   type: ChatStreamEvent["type"]
+    | "team_leader_started"
+    | "team_leader_completed"
+    | "team_leader_failed"
     | "team_worker_started"
     | "team_worker_completed"
     | "team_worker_failed";
@@ -2072,7 +2078,9 @@ export interface TeamRoomEvent extends Omit<ChatStreamEvent, "type" | "data"> {
 
 const teamRoomEventTypes = new Set<string>([
   "content", "content_delta", "tool_call", "tool_result", "steer", "error", "done",
-  "subagent_progress", "team_worker_started", "team_worker_completed", "team_worker_failed",
+  "subagent_progress",
+  "team_leader_started", "team_leader_completed", "team_leader_failed",
+  "team_worker_started", "team_worker_completed", "team_worker_failed",
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -2118,14 +2126,17 @@ function parseTeamRoomEvent(value: unknown): TeamRoomEvent {
     case "error":
       requireStringField(data, "message", type);
       break;
+    case "team_leader_started":
     case "team_worker_started":
       requireStringField(data, "agentId", type);
       requireStringField(data, "task", type);
       break;
+    case "team_leader_completed":
     case "team_worker_completed":
       requireStringField(data, "agentId", type);
       requireStringField(data, "content", type);
       break;
+    case "team_leader_failed":
     case "team_worker_failed":
       requireStringField(data, "agentId", type);
       requireStringField(data, "message", type);
@@ -2138,17 +2149,44 @@ function parseTeamRoomEvent(value: unknown): TeamRoomEvent {
   return value as unknown as TeamRoomEvent;
 }
 
+function normalizeAgentTeam(value: unknown): AgentTeam {
+  if (!isRecord(value)) throw new Error("team response is invalid");
+  const manager = isRecord(value.manager) ? value.manager : value.leader;
+  if (!isRecord(manager) || typeof manager.id !== "string" || typeof manager.name !== "string") {
+    throw new Error("team response is missing its Manager");
+  }
+  const leader = isRecord(value.leader) ? value.leader : manager;
+  if (!isRecord(leader) || typeof leader.id !== "string" || typeof leader.name !== "string") {
+    throw new Error("team response is missing its Leader");
+  }
+  const managerAgentId = typeof value.managerAgentId === "string"
+    ? value.managerAgentId
+    : manager.id;
+  const leaderAgentId = typeof value.leaderAgentId === "string"
+    ? value.leaderAgentId
+    : typeof value.managerAgentId === "string"
+      ? value.managerAgentId
+      : leader.id;
+  return {
+    ...(value as unknown as AgentTeam),
+    managerAgentId,
+    leaderAgentId,
+    manager: manager as unknown as TeamAgent,
+    leader: leader as unknown as TeamAgent,
+  };
+}
+
 export async function listTeams(): Promise<AgentTeam[]> {
   const res = await apiFetch("/api/teams");
   if (!res.ok) throw new Error(await readError(res, "failed to list teams"));
   const data = await res.json();
-  return Array.isArray(data?.teams) ? data.teams : [];
+  return Array.isArray(data?.teams) ? data.teams.map(normalizeAgentTeam) : [];
 }
 
 export async function getTeam(id: string): Promise<AgentTeam> {
   const res = await apiFetch(`/api/teams/${encodeURIComponent(id)}`);
   if (!res.ok) throw new Error(await readError(res, "failed to load team"));
-  return res.json();
+  return normalizeAgentTeam(await res.json());
 }
 
 export async function createTeam(input: TeamWriteInput): Promise<AgentTeam> {
@@ -2158,7 +2196,7 @@ export async function createTeam(input: TeamWriteInput): Promise<AgentTeam> {
     body: JSON.stringify(input),
   });
   if (!res.ok) throw new Error(await readError(res, "failed to create team"));
-  return res.json();
+  return normalizeAgentTeam(await res.json());
 }
 
 export async function updateTeam(id: string, input: TeamWriteInput): Promise<AgentTeam> {
@@ -2168,7 +2206,7 @@ export async function updateTeam(id: string, input: TeamWriteInput): Promise<Age
     body: JSON.stringify(input),
   });
   if (!res.ok) throw new Error(await readError(res, "failed to update team"));
-  return res.json();
+  return normalizeAgentTeam(await res.json());
 }
 
 export async function deleteTeam(id: string): Promise<void> {
@@ -2181,7 +2219,7 @@ export async function getTeamRoom(id: string): Promise<TeamRoomSnapshot> {
   if (!res.ok) throw new Error(await readError(res, "failed to load team room"));
   const data = await res.json();
   return {
-    team: data.team,
+    team: normalizeAgentTeam(data.team),
     history: Array.isArray(data.history) ? data.history : [],
   };
 }

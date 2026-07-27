@@ -14,6 +14,7 @@ import (
 
 	"github.com/fastclaw-ai/fastclaw/internal/auth"
 	"github.com/fastclaw-ai/fastclaw/internal/config"
+	"github.com/fastclaw-ai/fastclaw/internal/creator"
 	"github.com/fastclaw-ai/fastclaw/internal/scope"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
 	"github.com/fastclaw-ai/fastclaw/internal/users"
@@ -30,6 +31,7 @@ type teamWriteRequest struct {
 	Name           string   `json:"name"`
 	Description    string   `json:"description,omitempty"`
 	ManagerAgentID string   `json:"managerAgentId"`
+	LeaderAgentID  string   `json:"leaderAgentId,omitempty"`
 	WorkerAgentIDs []string `json:"workerAgentIds"`
 	MaxDelegations int      `json:"maxDelegations,omitempty"`
 }
@@ -43,9 +45,11 @@ type teamView struct {
 	ID             string          `json:"id"`
 	Name           string          `json:"name"`
 	Description    string          `json:"description,omitempty"`
+	LeaderAgentID  string          `json:"leaderAgentId"`
 	ManagerAgentID string          `json:"managerAgentId"`
 	WorkerAgentIDs []string        `json:"workerAgentIds"`
 	MaxDelegations int             `json:"maxDelegations"`
+	Leader         teamAgentView   `json:"leader"`
 	Manager        teamAgentView   `json:"manager"`
 	Workers        []teamAgentView `json:"workers"`
 	RoomID         string          `json:"roomId"`
@@ -281,16 +285,24 @@ func (s *Server) requireTeamUser(w http.ResponseWriter, r *http.Request, write b
 func (s *Server) validateTeam(ctx context.Context, uid string, req teamWriteRequest) (config.TeamEntry, error) {
 	name := strings.TrimSpace(req.Name)
 	managerID := strings.TrimSpace(req.ManagerAgentID)
+	leaderID := strings.TrimSpace(req.LeaderAgentID)
+	if managerID == "" {
+		return config.TeamEntry{}, errors.New("managerAgentId is required")
+	}
+	// Compatibility for pre-three-layer clients: their Manager remains the
+	// coordinator. New clients always send a distinct Leader.
+	if leaderID == "" {
+		leaderID = managerID
+	} else if leaderID == managerID {
+		return config.TeamEntry{}, errors.New("leaderAgentId must be different from managerAgentId")
+	}
 	if name == "" {
 		return config.TeamEntry{}, errors.New("team name is required")
 	}
 	if len([]rune(name)) > 80 {
 		return config.TeamEntry{}, errors.New("team name must be 80 characters or fewer")
 	}
-	if managerID == "" {
-		return config.TeamEntry{}, errors.New("managerAgentId is required")
-	}
-	seen := map[string]bool{managerID: true}
+	seen := map[string]bool{managerID: true, leaderID: true}
 	workers := make([]string, 0, len(req.WorkerAgentIDs))
 	for _, raw := range req.WorkerAgentIDs {
 		id := strings.TrimSpace(raw)
@@ -306,13 +318,21 @@ func (s *Server) validateTeam(ctx context.Context, uid string, req teamWriteRequ
 	if len(workers) > maxTeamWorkers {
 		return config.TeamEntry{}, errors.New("a team can have at most 8 Workers")
 	}
-	for _, id := range append([]string{managerID}, workers...) {
+	memberIDs := []string{managerID}
+	if leaderID != managerID {
+		memberIDs = append(memberIDs, leaderID)
+	}
+	memberIDs = append(memberIDs, workers...)
+	for _, id := range memberIDs {
 		rec, err := s.dataStore.GetAgent(ctx, id)
 		if err != nil || rec == nil {
 			return config.TeamEntry{}, errors.New("agent not found: " + id)
 		}
 		if rec.UserID != uid {
 			return config.TeamEntry{}, errors.New("all Team members must be Agents owned by the current user")
+		}
+		if creator.IsCreatorRecord(rec) {
+			return config.TeamEntry{}, errors.New("the built-in Agent Creator cannot be used as a Team member")
 		}
 	}
 	maxDelegations := req.MaxDelegations
@@ -322,10 +342,11 @@ func (s *Server) validateTeam(ctx context.Context, uid string, req teamWriteRequ
 	if maxDelegations < 1 || maxDelegations > 16 {
 		return config.TeamEntry{}, errors.New("maxDelegations must be between 1 and 16")
 	}
-	members := append([]string{managerID}, workers...)
+	members := append([]string(nil), memberIDs...)
 	return config.TeamEntry{
 		Name: name, Description: strings.TrimSpace(req.Description),
-		ManagerAgentID: managerID, WorkerAgentIDs: workers, MaxDelegations: maxDelegations,
+		ManagerAgentID: managerID, LeaderAgentID: leaderID,
+		WorkerAgentIDs: workers, MaxDelegations: maxDelegations,
 		Agents: members, DefaultAgent: managerID, GroupBehavior: "mention-only",
 	}, nil
 }
@@ -371,6 +392,11 @@ func (s *Server) buildTeamView(ctx context.Context, uid, id string, team config.
 	if err != nil || manager == nil || manager.UserID != uid {
 		return teamView{}, errors.New("team Manager is missing or no longer owned by the user")
 	}
+	leaderID := team.LeaderID()
+	leader, err := s.dataStore.GetAgent(ctx, leaderID)
+	if err != nil || leader == nil || leader.UserID != uid {
+		return teamView{}, errors.New("team Leader is missing or no longer owned by the user")
+	}
 	workers := make([]teamAgentView, 0, len(team.WorkerIDs()))
 	workerIDs := make([]string, 0, len(team.WorkerIDs()))
 	for _, workerID := range team.WorkerIDs() {
@@ -387,7 +413,9 @@ func (s *Server) buildTeamView(ctx context.Context, uid, id string, team config.
 	}
 	return teamView{
 		ID: id, Name: defaultIfEmpty(team.Name, id), Description: team.Description,
-		ManagerAgentID: managerID, WorkerAgentIDs: workerIDs, MaxDelegations: maxDelegations,
+		ManagerAgentID: managerID, LeaderAgentID: leaderID,
+		WorkerAgentIDs: workerIDs, MaxDelegations: maxDelegations,
+		Leader:  teamAgentView{ID: leaderID, Name: leader.Name},
 		Manager: teamAgentView{ID: managerID, Name: manager.Name}, Workers: workers,
 		RoomID: defaultTeamRoomID, RoomSessionID: teamRoomSessionID(id),
 	}, nil

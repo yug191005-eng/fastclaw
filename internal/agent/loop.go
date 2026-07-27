@@ -1982,6 +1982,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// Privileged conversational tools distinguish genuine user turns from
 	// cron/subagent/heartbeat/goal continuations using this trusted field.
 	a.registry.SetMessageSource(msg.Source)
+	a.registry.SetCurrentUserMessage(msg.Text)
 	// Plumb the persistent session_key for goal-scoped tools.
 	// SetSessionID above uses msg.ChatID (the channel-level chat
 	// identifier); goal tools need the durable session.Session.SessionKey
@@ -2054,6 +2055,9 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 
 	messages := make([]provider.Message, 0, len(sessionMsgs)+4)
 	messages = append(messages, provider.Message{Role: "system", Content: systemPrompt})
+	if runtimeInstructions := runtimeInstructionsFromContext(ctx); runtimeInstructions != "" {
+		messages = append(messages, provider.Message{Role: "system", Content: runtimeInstructions})
+	}
 	if hints := renderChannelHints(msg, a.splitReplies); hints != "" {
 		messages = append(messages, provider.Message{Role: "system", Content: hints})
 	}
@@ -2776,6 +2780,7 @@ func (a *Agent) handleMessageStreamUnlocked(ctx context.Context, msg bus.Inbound
 	// Privileged conversational tools distinguish genuine user turns from
 	// cron/subagent/heartbeat/goal continuations using this trusted field.
 	a.registry.SetMessageSource(msg.Source)
+	a.registry.SetCurrentUserMessage(msg.Text)
 	a.registry.SetGoalSessionKey(sess.SessionKey())
 	// Per-user file writes (USER.md / MEMORY.md) need to land in the
 	// per-turn chatter's row, not the UserSpace owner — see
@@ -2817,6 +2822,9 @@ func (a *Agent) handleMessageStreamUnlocked(ctx context.Context, msg bus.Inbound
 
 	messages := make([]provider.Message, 0, len(sessionMsgs)+4)
 	messages = append(messages, provider.Message{Role: "system", Content: systemPrompt})
+	if runtimeInstructions := runtimeInstructionsFromContext(ctx); runtimeInstructions != "" {
+		messages = append(messages, provider.Message{Role: "system", Content: runtimeInstructions})
+	}
 	if hints := renderChannelHints(msg, a.splitReplies); hints != "" {
 		messages = append(messages, provider.Message{Role: "system", Content: hints})
 	}

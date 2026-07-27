@@ -288,6 +288,13 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open store: %w", err)
 	}
+	if changed, err := ensureBuiltinProvider(context.Background(), st, env.Provider); err != nil {
+		st.Close()
+		return nil, fmt.Errorf("bootstrap builtin provider: %w", err)
+	} else if changed {
+		slog.Info("builtin provider initialized",
+			"name", env.Provider.Name, "apiBase", env.Provider.APIBase, "model", env.Provider.Model)
+	}
 
 	// Wire layer-3 agent config (per-agent overrides) to read from the DB.
 	config.AgentFileConfigLoader = makeStoreFirstAgentFileLoader(st)

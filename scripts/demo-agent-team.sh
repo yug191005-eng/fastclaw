@@ -4,6 +4,7 @@ set -euo pipefail
 FASTCLAW_URL="${FASTCLAW_URL:-http://127.0.0.1:8003}"
 FASTCLAW_TOKEN="${FASTCLAW_TOKEN:-}"
 MANAGER_AGENT_ID="${MANAGER_AGENT_ID:-}"
+LEADER_AGENT_ID="${LEADER_AGENT_ID:-}"
 WORKER_AGENT_IDS="${WORKER_AGENT_IDS:-}"
 TEAM_ID="${TEAM_ID:-}"
 TEAM_NAME="${TEAM_NAME:-CLI Demo Team $(date -u +%Y%m%d-%H%M%S)}"
@@ -15,6 +16,7 @@ if [[ -z "$FASTCLAW_TOKEN" ]]; then
 Usage (create a Team):
   FASTCLAW_TOKEN=<user-api-key> \
   MANAGER_AGENT_ID=<agt_manager> \
+  LEADER_AGENT_ID=<agt_leader> \
   WORKER_AGENT_IDS=<agt_worker_a,agt_worker_b> \
   ./scripts/demo-agent-team.sh "your task"
 
@@ -37,21 +39,23 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ -z "$TEAM_ID" ]]; then
-  if [[ -z "$MANAGER_AGENT_ID" || -z "$WORKER_AGENT_IDS" ]]; then
-    echo "MANAGER_AGENT_ID and WORKER_AGENT_IDS are required when TEAM_ID is empty" >&2
+  if [[ -z "$MANAGER_AGENT_ID" || -z "$LEADER_AGENT_ID" || -z "$WORKER_AGENT_IDS" ]]; then
+    echo "MANAGER_AGENT_ID, LEADER_AGENT_ID and WORKER_AGENT_IDS are required when TEAM_ID is empty" >&2
     exit 2
   fi
-  payload=$(python3 - "$TEAM_NAME" "$MANAGER_AGENT_ID" "$WORKER_AGENT_IDS" <<'PY'
+  payload=$(python3 - "$TEAM_NAME" "$MANAGER_AGENT_ID" "$LEADER_AGENT_ID" "$WORKER_AGENT_IDS" <<'PY'
 import json, sys
 name = sys.argv[1]
 manager = sys.argv[2]
-workers = list(dict.fromkeys(item.strip() for item in sys.argv[3].split(",") if item.strip()))
+leader = sys.argv[3]
+workers = list(dict.fromkeys(item.strip() for item in sys.argv[4].split(",") if item.strip()))
 if not 1 <= len(workers) <= 8:
     raise SystemExit("WORKER_AGENT_IDS must contain 1-8 distinct IDs")
 print(json.dumps({
     "name": name,
     "description": "Created by scripts/demo-agent-team.sh",
     "managerAgentId": manager,
+    "leaderAgentId": leader,
     "workerAgentIds": workers,
     "maxDelegations": 8,
 }))

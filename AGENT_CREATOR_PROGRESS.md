@@ -2,7 +2,7 @@
 
 > 更新时间：2026-07-24  
 > 当前分支：`feat/light-agent-team`  
-> 快照基线：`600c679 #LLM-2# feat: add lightweight agent teams`
+> 当前开发基线：`7299fbf #LLM-2# wip: snapshot agent creator implementation`
 
 ## 1. 当前目标
 
@@ -28,6 +28,12 @@
   - 可选：`BOOTSTRAP.md`、`AGENTS.md`、`TOOLS.md`
 - 新 Agent 强制 private，默认 `promptMode=agent`，可选择 `chatbot`；model 为空时继承 Creator 当前 model。
 - 返回 Agent ID、名称、model、promptMode、写入文件和 chat URL。
+- Creator 现在向工具提交结构化 `AgentDesign`，服务端统一渲染专业配置，不再接受模型任意提交 Markdown 文件：
+  - Role / Purpose / Audience / Language / Tone
+  - Responsibilities / Operating Principles / Boundaries / Escalation Rules
+  - Output Style，以及可选的首次对话、工具和编排指引
+- 服务端会拒绝缺少职责、边界或至少两项工作原则的过薄设计。
+- 创建确认是执行时硬门禁，只接受独立的明确确认短句；“不要确认创建”“我还没有确认创建”等包含确认词的否定句不会误触发。
 
 ### 2.3 原子持久化
 
@@ -72,6 +78,28 @@
 
 - README 已增加 Agent Creator 默认发放、对话式预览确认、个性化文件和 quota-exempt 说明。
 
+### 2.7 安全内置 Provider
+
+- 新增可选的首次启动 Provider 引导：
+  - 默认 endpoint：`https://api.zygtoken.com`
+  - 默认 model：`gpt-5.5`
+  - API key 仅从 `FASTCLAW_BUILTIN_PROVIDER_API_KEY` 读取，不写入源码。
+- 只有提供凭据时才创建系统 Provider；已有 Provider 和已有默认模型均不会被覆盖。
+- 引导完成后会清除进程环境中的凭据变量；日志只记录 Provider 名称、地址和模型，不记录密钥。
+
+### 2.8 Manager → Team Leader → Worker 三层 AgentTeam
+
+- 参考原 AgentTeams 的组织边界，保留并实现三层职责：
+  - Manager：用户入口、定义团队级目标、验收 Leader 结果、对最终答案负责。
+  - Team Leader：团队内部规划、Worker 分工、结果复核和统一汇总。
+  - Worker：执行专业任务，不能递归委派。
+- 服务端受信任 Scope 强制两条合法边：
+  - Manager 只能委派配置中的 Team Leader。
+  - Team Leader 只能委派该 Team 白名单内的 Workers。
+- Manager 和 Leader 分别获得服务端生成的管理/领导协议；浏览器参数和模型工具参数都不能扩大成员白名单或预算。
+- Team Room 可展示 Leader 和 Worker 的开始、完成、失败事件；两类下级 Agent 的 token/tool 临时流不会与 Manager 输出混杂。
+- 旧 `Manager → Workers` Team 未配置 `leaderAgentId` 时仍可按旧拓扑运行；Web 新建 Team 强制选择互不相同的 Manager、Leader 和至少一个 Worker。
+
 ## 3. 主要新增文件
 
 - `internal/creator/creator.go`
@@ -89,15 +117,21 @@
 
 ## 4. 最近验证结果
 
-使用项目要求的 Go 1.25.0 临时工具链：`/tmp/fastclaw-go1.25.0/go/bin/go`。
+本机已安装并使用 `go1.26.3 darwin/amd64`。
 
 最新一轮已通过：
 
 ```bash
-PATH=/tmp/fastclaw-go1.25.0/go/bin:$PATH go test ./...
-PATH=/tmp/fastclaw-go1.25.0/go/bin:$PATH \
-  go test -race ./internal/store ./internal/creator ./internal/agent/tools \
-                ./internal/agent ./internal/gateway ./internal/api ./internal/setup
+GOCACHE=/tmp/fastclaw-gocache go test ./...
+GOCACHE=/tmp/fastclaw-gocache \
+  go test -race ./internal/creator ./internal/agent/tools ./internal/gateway \
+                ./internal/setup ./internal/teamctx ./internal/teamleader \
+                ./internal/teammanager
+cd web
+pnpm exec tsc --noEmit
+pnpm exec eslint src/lib/api.ts src/app/teams/page.tsx \
+                 src/components/team-room-screen.tsx
+pnpm exec next build --webpack
 git diff --check
 ```
 
@@ -123,7 +157,6 @@ git diff --check
 
 ## 7. 尚未执行/后续建议
 
-1. 在新机器 checkout 本快照分支后安装 Go 1.25+，重新运行全仓和 race 测试。
-2. 再执行一次最终独立安全复审，重点检查 Creator mutation、API key tier、stale cache 和 admin bundle transaction。
-3. 用户此前提出的“本机安装 Go”及“将 FastClaw 默认 provider 设置为当前 cc-switch provider”尚未执行；该请求在实施前被切换为提交快照任务。
-4. 视需要把临时快照拆分为更聚焦的 commits，再发起 PR/合并。
+1. 再执行一次最终只读安全复审，重点检查 Creator 确认门禁、三层委派 Scope、API key tier 和 Provider 密钥引导。
+2. 在实际运行环境通过秘密管理方式设置 `FASTCLAW_BUILTIN_PROVIDER_API_KEY`；真实密钥不得提交到 Git。
+3. 视需要把 Creator、Provider、三层 AgentTeam 拆分为聚焦 commits，再发起 PR/合并。

@@ -7,16 +7,19 @@ import (
 
 func TestScopeEnforcesWorkerAllowlistAndDelegationBudget(t *testing.T) {
 	scope := &Scope{
-		UserID: "u1", TeamID: "team1", ManagerAgentID: "manager",
-		WorkerAgentIDs: map[string]struct{}{"worker": {}}, MaxDelegations: 2,
+		UserID: "u1", TeamID: "team1", ManagerAgentID: "manager", LeaderAgentID: "leader",
+		WorkerAgentIDs: map[string]struct{}{"worker": {}}, MaxDelegations: 1,
 	}
-	if scope.AllowDelegation("other") {
-		t.Fatal("non-member Worker was allowed")
+	if _, ok := scope.AllowDelegation("manager", "worker"); ok {
+		t.Fatal("Manager bypassed Team Leader")
 	}
-	if !scope.AllowDelegation("worker") || !scope.AllowDelegation("worker") {
-		t.Fatal("allowed Worker did not receive its delegation budget")
+	if role, ok := scope.AllowDelegation("manager", "leader"); !ok || role != "leader" {
+		t.Fatalf("Manager→Leader = %q, %v", role, ok)
 	}
-	if scope.AllowDelegation("worker") {
+	if role, ok := scope.AllowDelegation("leader", "worker"); !ok || role != "worker" {
+		t.Fatalf("Leader→Worker = %q, %v", role, ok)
+	}
+	if _, ok := scope.AllowDelegation("leader", "worker"); ok {
 		t.Fatal("delegation budget was exceeded")
 	}
 	ctx := WithScope(context.Background(), scope)

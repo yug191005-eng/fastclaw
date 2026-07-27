@@ -20,6 +20,7 @@ func TestTeamCRUDPersistsOwnerScopedTopology(t *testing.T) {
 	owner := createSkillInstallTestUser(t, ctx, accts, "team-owner", users.RoleUser)
 	for _, ag := range []store.AgentRecord{
 		{ID: "agt_manager", UserID: owner.ID, Name: "Manager"},
+		{ID: "agt_leader", UserID: owner.ID, Name: "Team Leader"},
 		{ID: "agt_worker_a", UserID: owner.ID, Name: "Researcher"},
 		{ID: "agt_worker_b", UserID: owner.ID, Name: "Developer"},
 	} {
@@ -30,7 +31,7 @@ func TestTeamCRUDPersistsOwnerScopedTopology(t *testing.T) {
 	}
 	ident := auth.Identity{UserID: owner.ID, Role: users.RoleUser, AuthMethod: "session"}
 
-	createBody := `{"name":"Product Team","description":"MVP team","managerAgentId":"agt_manager","workerAgentIds":["agt_worker_a","agt_worker_b"],"maxDelegations":4}`
+	createBody := `{"name":"Product Team","description":"MVP team","managerAgentId":"agt_manager","leaderAgentId":"agt_leader","workerAgentIds":["agt_worker_a","agt_worker_b"],"maxDelegations":4}`
 	createRR := httptest.NewRecorder()
 	s.handleCreateTeam(createRR, teamHandlerRequest(http.MethodPost, "/api/teams", createBody, ident, ""))
 	if createRR.Code != http.StatusCreated {
@@ -40,7 +41,10 @@ func TestTeamCRUDPersistsOwnerScopedTopology(t *testing.T) {
 	if err := json.Unmarshal(createRR.Body.Bytes(), &created); err != nil {
 		t.Fatalf("decode create: %v", err)
 	}
-	if created.ID == "" || created.ManagerAgentID != "agt_manager" || len(created.Workers) != 2 {
+	if created.ID == "" || created.LeaderAgentID != "agt_leader" ||
+		created.ManagerAgentID != "agt_manager" || created.Leader.ID != "agt_leader" ||
+		created.Manager.ID != "agt_manager" ||
+		len(created.Workers) != 2 {
 		t.Fatalf("created = %#v", created)
 	}
 	if created.RoomSessionID != teamRoomSessionID(created.ID) {
@@ -53,7 +57,7 @@ func TestTeamCRUDPersistsOwnerScopedTopology(t *testing.T) {
 		t.Fatalf("list status=%d body=%s", listRR.Code, listRR.Body.String())
 	}
 
-	updateBody := `{"name":"Product Delivery","managerAgentId":"agt_manager","workerAgentIds":["agt_worker_b"],"maxDelegations":2}`
+	updateBody := `{"name":"Product Delivery","managerAgentId":"agt_manager","leaderAgentId":"agt_leader","workerAgentIds":["agt_worker_b"],"maxDelegations":2}`
 	updateRR := httptest.NewRecorder()
 	s.handleUpdateTeam(updateRR, teamHandlerRequest(http.MethodPut, "/api/teams/"+created.ID, updateBody, ident, created.ID))
 	if updateRR.Code != http.StatusOK {

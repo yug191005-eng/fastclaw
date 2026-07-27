@@ -14,9 +14,9 @@ import (
 
 const teamWorkerTimeout = 5 * time.Minute
 
-// teamSubAgentSpawner dispatches a Manager's spawn_subagent call to another
-// fully configured FastClaw Agent. Authorization comes from a trusted
-// teamctx.Scope installed by the Team Room handler, never from model args.
+// teamSubAgentSpawner dispatches only the two allowed organizational edges:
+// Manager→Team Leader and Team Leader→Worker. Authorization comes from a
+// trusted teamctx.Scope installed by the Team Room handler, never model args.
 type teamSubAgentSpawner struct {
 	agents *agent.Manager
 	userID string
@@ -28,57 +28,62 @@ func (s *teamSubAgentSpawner) SpawnSubAgent(ctx context.Context, agentID string,
 		return "", fmt.Errorf("spawn_subagent is only available inside an authenticated AgentTeam room")
 	}
 	callerAgentID := msg.UserID
-	if callerAgentID == "" || callerAgentID != scope.ManagerAgentID {
-		return "", fmt.Errorf("only this team's Manager can delegate work")
-	}
 	if scope.UserID != s.userID {
 		return "", fmt.Errorf("AgentTeam user scope mismatch")
 	}
-	if _, allowed := scope.WorkerAgentIDs[agentID]; !allowed {
-		return "", fmt.Errorf("agent %q is not a Worker in this team", agentID)
+	targetRole, allowed := scope.AllowDelegation(callerAgentID, agentID)
+	if !allowed {
+		return "", fmt.Errorf("delegation %q → %q is outside this team's Manager→Leader→Worker topology or budget", callerAgentID, agentID)
 	}
-	if !scope.AllowDelegation(agentID) {
-		return "", fmt.Errorf("team delegation limit reached")
-	}
-	worker := s.agents.AgentByID(agentID)
-	if worker == nil {
-		return "", fmt.Errorf("team Worker %q is not available", agentID)
+	target := s.agents.AgentByID(agentID)
+	if target == nil {
+		return "", fmt.Errorf("team %s %q is not available", targetRole, agentID)
 	}
 
 	// The deadline starts before HandleMessage enters the Agent-wide gate,
 	// so queueing behind another Web/IM/Team turn counts toward the same
 	// five-minute budget and cancellation is honored while waiting.
-	workerCtx, cancel := context.WithTimeout(ctx, teamWorkerTimeout)
+	targetCtx, cancel := context.WithTimeout(ctx, teamWorkerTimeout)
 	defer cancel()
-	agent.EmitExternalEvent(ctx, agent.ChatEvent{Type: "team_worker_started", Data: map[string]any{
+	eventPrefix := "team_" + targetRole
+	agent.EmitExternalEvent(ctx, agent.ChatEvent{Type: eventPrefix + "_started", Data: map[string]any{
 		"teamId": scope.TeamID, "roomId": scope.RoomID, "agentId": agentID, "task": msg.Text,
 	}})
 
-	// Hide the parent's stream from the Worker. The Team Room receives only
-	// explicit lifecycle/final events below, so Worker token deltas and tool
-	// internals cannot interleave with the Manager's output.
-	workerCtx = agent.ContextWithStream(workerCtx, nil, nil, nil, "", "", "")
-	workerCtx = agent.ContextWithChatEvents(workerCtx, nil)
-	workerMsg := bus.InboundMessage{
+	// Hide the parent's stream from the delegated Agent while preserving a
+	// sealed route for explicit Leader/Worker lifecycle events. This lets a
+	// delegated Leader report nested Worker progress without interleaving
+	// either delegated Agent's raw token/tool stream with the Manager.
+	targetCtx = agent.ContextWithExternalEvents(targetCtx, ctx)
+	targetCtx = agent.ContextWithStream(targetCtx, nil, nil, nil, "", "", "")
+	targetCtx = agent.ContextWithChatEvents(targetCtx, nil)
+	targetMsg := bus.InboundMessage{
 		Channel:     "web-team",
 		AccountID:   scope.TeamID,
-		ChatID:      "team-" + scope.TeamID + "-room-" + scope.RoomID + "-worker-" + agentID,
+		ChatID:      "team-" + scope.TeamID + "-room-" + scope.RoomID + "-" + targetRole + "-" + agentID,
 		UserID:      scope.UserID,
 		OwnerUserID: scope.UserID,
 		AgentID:     agentID,
 		Text:        msg.Text,
 		PeerKind:    "dm",
-		SenderName:  scope.ManagerAgentID,
+		SenderName:  callerAgentID,
 		Source:      bus.SourceSubAgent,
 	}
-	result := worker.HandleMessage(workerCtx, workerMsg)
-	if err := workerCtx.Err(); err != nil {
-		agent.EmitExternalEvent(ctx, agent.ChatEvent{Type: "team_worker_failed", Data: map[string]any{
+	if targetRole == "leader" && scope.LeaderInstructions != "" {
+		targetCtx = agent.ContextWithRuntimeInstructions(targetCtx, scope.LeaderInstructions)
+	} else {
+		// A Worker inherits the Leader's cancellation and Team scope, but
+		// never the Leader's management instructions.
+		targetCtx = agent.ContextWithRuntimeInstructions(targetCtx, "")
+	}
+	result := target.HandleMessage(targetCtx, targetMsg)
+	if err := targetCtx.Err(); err != nil {
+		agent.EmitExternalEvent(ctx, agent.ChatEvent{Type: eventPrefix + "_failed", Data: map[string]any{
 			"teamId": scope.TeamID, "roomId": scope.RoomID, "agentId": agentID, "message": err.Error(),
 		}})
-		return "", fmt.Errorf("team Worker timed out or was cancelled: %w", err)
+		return "", fmt.Errorf("team %s timed out or was cancelled: %w", targetRole, err)
 	}
-	agent.EmitExternalEvent(ctx, agent.ChatEvent{Type: "team_worker_completed", Data: map[string]any{
+	agent.EmitExternalEvent(ctx, agent.ChatEvent{Type: eventPrefix + "_completed", Data: map[string]any{
 		"teamId": scope.TeamID, "roomId": scope.RoomID, "agentId": agentID, "content": result,
 	}})
 	return result, nil
@@ -86,8 +91,8 @@ func (s *teamSubAgentSpawner) SpawnSubAgent(ctx context.Context, agentID string,
 
 var _ tools.SubAgentSpawner = (*teamSubAgentSpawner)(nil)
 
-// wireTeamSubagents exposes spawn_subagent only on Agents configured as a
-// Team Manager. Per-call teamctx checks still enforce the exact Worker list.
+// wireTeamSubagents exposes spawn_subagent to configured Managers and Team
+// Leaders. Per-call teamctx checks enforce the exact edge and allowlist.
 func wireTeamSubagents(cfg *config.Config, agents *agent.Manager, userID string) {
 	if cfg == nil || agents == nil || len(cfg.Teams) == 0 {
 		return
@@ -96,12 +101,18 @@ func wireTeamSubagents(cfg *config.Config, agents *agent.Manager, userID string)
 	wired := map[string]bool{}
 	for _, team := range cfg.Teams {
 		managerID := team.ManagerID()
-		if managerID == "" || len(team.WorkerIDs()) == 0 || wired[managerID] {
+		leaderID := team.LeaderID()
+		if managerID == "" || leaderID == "" || len(team.WorkerIDs()) == 0 {
 			continue
 		}
-		if manager := agents.AgentByID(managerID); manager != nil {
-			manager.SetSubAgentSpawner(spawner)
-			wired[managerID] = true
+		for _, coordinatorID := range []string{managerID, leaderID} {
+			if wired[coordinatorID] {
+				continue
+			}
+			if coordinator := agents.AgentByID(coordinatorID); coordinator != nil {
+				coordinator.SetSubAgentSpawner(spawner)
+				wired[coordinatorID] = true
+			}
 		}
 	}
 }

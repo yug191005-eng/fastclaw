@@ -1,6 +1,6 @@
 # FastClaw 轻量 AgentTeam
 
-FastClaw AgentTeam 把当前用户已有的多个 Agent 组合成一个 **Manager → Workers** 团队。所有 Agent 继续运行在同一个 FastClaw runtime 中，不部署 AgentTeams Controller、Kubernetes、Matrix、MinIO、Higress 或独立 Worker 容器。
+FastClaw AgentTeam 把当前用户已有的多个 Agent 组合成 **Manager → Team Leader → Workers** 三层团队。Manager 面向用户并对最终结果负责；Team Leader 负责团队内部拆解、委派和验收；Worker 专注执行具体任务。所有 Agent 继续运行在同一个 FastClaw runtime 中。
 
 ## 产品入口
 
@@ -8,7 +8,7 @@ FastClaw AgentTeam 把当前用户已有的多个 Agent 组合成一个 **Manage
 
 1. 进入左侧 **Teams**；
 2. 点击 **Create team**；
-3. 选择一个 Manager 和 1–8 个 Workers；
+3. 选择一个 Manager、一个 Team Leader 和 1–8 个 Workers；
 4. 打开 Team Room；
 5. 把目标发送给 Manager。
 
@@ -20,7 +20,7 @@ FastClaw AgentTeam 把当前用户已有的多个 Agent 组合成一个 **Manage
 最后汇总成分阶段实施计划和测试清单。
 ```
 
-Room 时间线会展示用户任务、Manager 流式输出、Worker 开始/完成/失败状态，以及 Manager 最终汇总。刷新页面可以恢复**已经持久化完成**的用户、Manager 和 `spawn_subagent` Worker 结果；正在执行的协作在 Stop、刷新或连接断开时会取消，不承诺断线续传。
+Room 时间线会展示用户任务、Manager 流式输出、Team Leader 和 Worker 的开始/完成/失败状态，以及 Manager 最终汇总。刷新页面可以恢复**已经持久化完成**的用户、Manager 和一级委派结果；正在执行的协作在 Stop、刷新或连接断开时会取消，不承诺断线续传。
 
 ## 架构
 
@@ -31,14 +31,18 @@ FastClaw Web /teams/{teamId}/room
 POST /api/teams/{teamId}/room/stream
         │ 认证用户 + 读取用户私有 Team 配置
         ▼
-Manager Agent（现有 FastClaw Agent）
+Manager Agent（全局管理协议）
+        │ spawn_subagent(leaderId, team brief)
+        │ 服务端禁止 Manager 越级委派 Worker
+        ▼
+Team Leader Agent（团队领导协议）
         │ spawn_subagent(agentId, task)
         │ 服务端校验 Team Context 与 Worker allowlist
         ▼
 Worker Agent（现有 FastClaw Agent）
         │ 最终结果
         ▼
-Manager 综合回答 → SSE → Team Room
+Team Leader 复核汇总 → Manager 验收并回答 → SSE → Team Room
 ```
 
 Team 元数据继续使用 FastClaw `configs` 表中的用户级 `teams` setting。Agent 的模型、Skills、MCP、Memory、Session 和 Workspace 仍由原生 FastClaw 管理。
@@ -56,10 +60,13 @@ Authorization: Bearer <user-or-admin-key>
   "name": "Product Delivery",
   "description": "产品研发协作团队",
   "managerAgentId": "agt_manager",
+  "leaderAgentId": "agt_leader",
   "workerAgentIds": ["agt_researcher", "agt_developer"],
   "maxDelegations": 8
 }
 ```
+
+旧的两层 Team 没有 `leaderAgentId` 时继续按 Manager→Workers 运行；新建 Team 应显式提供互不相同的 Manager 和 Team Leader。
 
 ### Team CRUD
 
@@ -87,6 +94,9 @@ POST /api/teams/{id}/room/stream
 
 SSE 事件除现有 `content_delta`、`content`、`tool_call`、`tool_result`、`done` 外，还包括：
 
+- `team_leader_started`
+- `team_leader_completed`
+- `team_leader_failed`
 - `team_worker_started`
 - `team_worker_completed`
 - `team_worker_failed`
@@ -101,6 +111,7 @@ SSE 事件除现有 `content_delta`、`content`、`tool_call`、`tool_result`、
 export FASTCLAW_URL=http://127.0.0.1:8003
 export FASTCLAW_TOKEN='<user-api-key>'
 export MANAGER_AGENT_ID='agt_manager'
+export LEADER_AGENT_ID='agt_leader'
 export WORKER_AGENT_IDS='agt_researcher,agt_developer'
 
 ./scripts/demo-agent-team.sh \
@@ -115,14 +126,14 @@ export WORKER_AGENT_IDS='agt_researcher,agt_developer'
 - `type=agent` API Key 不能读取、创建、更新、删除或运行 Team。
 - act-as 只读身份不能执行 Team 写入或协作请求。
 - 浏览器不提交成员列表和 Agent Session ID；服务端从已保存 Team 派生。
-- 只有 Manager 获得 `spawn_subagent`；普通聊天没有可信 Team Context 时调用会被拒绝。
-- Dispatcher 每次调用重新校验 Manager、Worker allowlist、用户边界和单轮委派预算。
+- Manager 和 Team Leader 获得 `spawn_subagent`，但普通聊天没有可信 Team Context 时调用会被拒绝。
+- Dispatcher 强制 Manager 只能委派 Team Leader、Team Leader 只能委派白名单 Worker，并逐次校验用户边界和单轮预算。
 - Worker 不注册 `spawn_subagent`，不能递归委派。
 - 每 Team 最多 8 个 Workers；单轮默认最多 8 次、最多 16 次委派。
 - 每个 Agent 的所有 Web/API/IM/cron/Team turn 使用统一 gate 串行，等待过程支持取消；Worker 单次委派总预算为 5 分钟。
-- 同一 Team Room 单活；Stop、刷新或断开连接会取消 Manager 和由其派生的 Worker。
+- 同一 Team Room 单活；Stop、刷新或断开连接会取消 Manager、Team Leader 和由其派生的 Worker。
 - 当前 POST 使用专用阻塞事件通道，避免 EventHub 缓冲区丢失内容或 terminal event。
-- Worker 的 token/tool 临时事件不会混入 Manager 流，只展示明确的生命周期和最终结果。
+- Team Leader/Worker 的 token 和工具临时事件不会混入 Manager 流，只展示明确的生命周期和最终结果。
 - Team ID 不作为 Project ID，避免错误共享 Workspace。
 - 本地凭据导出文件通过 `.gitignore` 排除；API Token 只通过环境变量传入演示脚本。
 

@@ -228,6 +228,10 @@ type Registry struct {
 	// carry a non-empty value. Privileged conversational tools require the
 	// genuine user source and fail closed otherwise.
 	messageSource string
+	// currentUserMessage is the raw user-authored text for the in-flight
+	// turn. Agent Creator uses it to enforce an explicit confirmation at
+	// execution time instead of trusting the model to claim approval.
+	currentUserMessage string
 	// goalSessionKey is the persistent session_key (session.Session's
 	// opaque identifier) for the in-flight turn — distinct from
 	// sessionID above, which is just the channel's chatID. Goal tools
@@ -624,6 +628,35 @@ func (r *Registry) SetMessageContext(channel, accountID, chatID string) {
 // SetMessageSource records the trusted origin of the current inbound message.
 // The zero value is a genuine user message for backward compatibility.
 func (r *Registry) SetMessageSource(source string) { r.messageSource = source }
+
+// SetCurrentUserMessage records the genuine inbound text for privileged
+// conversational tools. Runtime-generated turns are still rejected by their
+// separate messageSource gate.
+func (r *Registry) SetCurrentUserMessage(message string) {
+	r.currentUserMessage = strings.TrimSpace(message)
+}
+
+// HasExplicitAgentCreationConfirmation recognizes deliberately narrow
+// confirmation language. A first-turn request such as "帮我创建一个研究 Agent"
+// does not pass; after preview the Creator asks the user to reply with one of
+// these explicit forms. This makes approval an execution-time invariant.
+func (r *Registry) HasExplicitAgentCreationConfirmation() bool {
+	message := strings.ToLower(strings.TrimSpace(r.currentUserMessage))
+	if message == "" {
+		return false
+	}
+	message = strings.Trim(message, " \t\r\n。.!！")
+	for _, phrase := range []string{
+		"确认创建", "确认并创建", "同意创建", "按此创建", "按这个方案创建", "就这样创建",
+		"confirm creation", "confirm and create", "approved, create", "approved. create",
+		"go ahead and create", "create the approved agent",
+	} {
+		if message == phrase {
+			return true
+		}
+	}
+	return false
+}
 
 // CanCreateOwnedAgent is the fail-closed runtime gate for create_agent.
 // The invoking UserSpace, actual Agent owner, and current chatter must all be

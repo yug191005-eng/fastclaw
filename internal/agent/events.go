@@ -13,6 +13,7 @@ type ChatEvent struct {
 }
 
 type chatEventsKey struct{}
+type externalEventsKey struct{}
 
 // ChatEventsFromContext retrieves the events channel from context, if present.
 //
@@ -30,6 +31,17 @@ func ChatEventsFromContext(ctx context.Context) chan<- ChatEvent {
 // to the hub for resume-on-reconnect.
 func ContextWithChatEvents(ctx context.Context, ch chan<- ChatEvent) context.Context {
 	return context.WithValue(ctx, chatEventsKey{}, ch)
+}
+
+// ContextWithExternalEvents preserves the parent turn's event stream for
+// trusted orchestration lifecycle events while a delegated Agent's own token
+// and tool events remain hidden. It is intentionally not used by model code.
+func ContextWithExternalEvents(ctx, parent context.Context) context.Context {
+	stream := streamFromContext(parent)
+	if stream == nil {
+		stream, _ = parent.Value(externalEventsKey{}).(*streamCtx)
+	}
+	return context.WithValue(ctx, externalEventsKey{}, stream)
 }
 
 // emitEvent fans one event out to every consumer registered on ctx:
@@ -96,5 +108,8 @@ func emitEvent(ctx context.Context, evt ChatEvent) {
 // current parent turn. Tool/model code still cannot choose the persistence
 // coordinates: those remain sealed inside ContextWithStream.
 func EmitExternalEvent(ctx context.Context, evt ChatEvent) {
+	if stream, _ := ctx.Value(externalEventsKey{}).(*streamCtx); stream != nil {
+		ctx = context.WithValue(ctx, streamCtxKey{}, stream)
+	}
 	emitEvent(ctx, evt)
 }

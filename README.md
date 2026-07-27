@@ -64,7 +64,7 @@ Open `http://localhost:18953` and login with your admin token.
 
 ### 3. Agent Management
 
-Every registered dashboard user automatically owns a private built-in **Agent Creator**. Open it and describe the Agent you want in one sentence; it asks only the necessary follow-up questions, previews the design, then creates a persistent top-level Agent after approval. The new Agent inherits the current model unless you choose another one, and receives personalized `SOUL.md`, `IDENTITY.md`, and optional `BOOTSTRAP.md` / `AGENTS.md` / `TOOLS.md` files. The built-in Creator does not consume `agent_quota`.
+Every registered dashboard user automatically owns a private built-in **Agent Creator**. Open it and describe the Agent you want in one sentence; it asks only the necessary follow-up questions and previews a structured professional design. After the user replies with the explicit confirmation phrase, trusted server code renders a persistent top-level Agent with canonical `SOUL.md` and `IDENTITY.md`, plus optional `BOOTSTRAP.md` / `AGENTS.md` / `TOOLS.md`. The new Agent inherits the current model unless the user chooses another one, and the built-in Creator does not consume `agent_quota`.
 
 Click an agent to enter its management panel:
 
@@ -186,11 +186,16 @@ database and is edited through the dashboard or `fastclaw agents config`.
 | `FASTCLAW_SANDBOX_ENABLED` | dashboard | Override the Settings → Runtime toggle. |
 | `FASTCLAW_SANDBOX_BACKEND` | dashboard | `docker` or `e2b`. |
 | `FASTCLAW_SANDBOX_IMAGE` | dashboard | Docker image (Docker backend) or template id (E2B). |
+| `FASTCLAW_BUILTIN_PROVIDER_API_KEY` | unset | On first boot, securely seed the built-in `zygtoken` OpenAI-compatible provider and make `zygtoken/gpt-5.5` the default. The key is persisted to the provider store, scrubbed from the daemon environment, and never belongs in source control. |
+| `FASTCLAW_BUILTIN_PROVIDER_NAME` | `zygtoken` | Bootstrap provider key; existing provider rows are never overwritten. |
+| `FASTCLAW_BUILTIN_PROVIDER_API_BASE` | `https://api.zygtoken.com` | Bootstrap provider endpoint; normalized to the OpenAI-compatible `/v1` base. |
+| `FASTCLAW_BUILTIN_PROVIDER_API_TYPE` | `openai` | Bootstrap provider API type. |
+| `FASTCLAW_BUILTIN_PROVIDER_MODEL` | `gpt-5.5` | Bootstrap model ID. Existing non-empty system defaults are preserved. |
 | `FASTCLAW_OBJECT_STORE_*` | unset | S3-compatible blob store for distributed deploys (multi-pod skill / file hydration). |
 | `FASTCLAW_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error`. |
 
-Anything not on this list — providers, models, default model, skill
-catalog, channels, plugin config, scheduler — is configured at runtime
+After optional first-boot provider seeding, providers, models, default model,
+skill catalog, channels, plugin config, and scheduler are configured at runtime
 through the web UI (`http://localhost:18953`) or the CLI (`fastclaw
 agents config`, `fastclaw provider`, `fastclaw skill`).
 

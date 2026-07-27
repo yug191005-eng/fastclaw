@@ -14,11 +14,12 @@ import (
 // the `env:` tag below) at the process / container level. systemd unit,
 // docker-compose, k8s deployment env are the canonical places.
 type EnvConfig struct {
-	Gateway EnvGateway
-	Storage EnvStorage
-	Sandbox EnvSandbox
-	Redis   EnvRedis
-	Log     EnvLog
+	Gateway  EnvGateway
+	Storage  EnvStorage
+	Sandbox  EnvSandbox
+	Redis    EnvRedis
+	Log      EnvLog
+	Provider EnvBuiltinProvider
 }
 
 type EnvGateway struct {
@@ -57,6 +58,18 @@ type EnvLog struct {
 	Debug bool   // FASTCLAW_DEBUG_MODE   — enable verbose debug output (prompt dump, etc.)
 }
 
+// EnvBuiltinProvider describes the optional secure bootstrap provider. The
+// endpoint/model defaults are built in, but no provider row is created unless
+// FASTCLAW_BUILTIN_PROVIDER_API_KEY is supplied. This keeps credentials out of
+// source control while making a first boot immediately usable.
+type EnvBuiltinProvider struct {
+	Name    string // FASTCLAW_BUILTIN_PROVIDER_NAME — default "zygtoken"
+	APIKey  string // FASTCLAW_BUILTIN_PROVIDER_API_KEY
+	APIBase string // FASTCLAW_BUILTIN_PROVIDER_API_BASE — default https://api.zygtoken.com
+	APIType string // FASTCLAW_BUILTIN_PROVIDER_API_TYPE — default "openai"
+	Model   string // FASTCLAW_BUILTIN_PROVIDER_MODEL — default "gpt-5.5"
+}
+
 // LoadEnv reads the bootstrap configuration from FASTCLAW_* environment
 // variables. There is no config file: deployment-time settings are part
 // of the deployment manifest (systemd / docker-compose / k8s env).
@@ -65,6 +78,10 @@ func LoadEnv() *EnvConfig {
 		// Defaults — used when the env var isn't set. AutoMigrate=true
 		// makes a fresh sqlite install boot without manual schema steps.
 		Storage: EnvStorage{AutoMigrate: true},
+		Provider: EnvBuiltinProvider{
+			Name: "zygtoken", APIBase: "https://api.zygtoken.com",
+			APIType: "openai", Model: "gpt-5.5",
+		},
 	}
 
 	if v := os.Getenv("FASTCLAW_PORT"); v != "" {
@@ -141,6 +158,21 @@ func LoadEnv() *EnvConfig {
 	}
 	if v := os.Getenv("FASTCLAW_DEBUG_MODE"); v == "true" || v == "1" {
 		cfg.Log.Debug = true
+	}
+	if v := os.Getenv("FASTCLAW_BUILTIN_PROVIDER_NAME"); v != "" {
+		cfg.Provider.Name = v
+	}
+	if v := os.Getenv("FASTCLAW_BUILTIN_PROVIDER_API_KEY"); v != "" {
+		cfg.Provider.APIKey = v
+	}
+	if v := os.Getenv("FASTCLAW_BUILTIN_PROVIDER_API_BASE"); v != "" {
+		cfg.Provider.APIBase = v
+	}
+	if v := os.Getenv("FASTCLAW_BUILTIN_PROVIDER_API_TYPE"); v != "" {
+		cfg.Provider.APIType = v
+	}
+	if v := os.Getenv("FASTCLAW_BUILTIN_PROVIDER_MODEL"); v != "" {
+		cfg.Provider.Model = v
 	}
 	return cfg
 }
@@ -225,6 +257,7 @@ func ScrubBootSecrets() {
 		"FASTCLAW_REDIS_PASSWORD",
 		"BOXLITE_API_KEY",
 		"E2B_API_KEY",
+		"FASTCLAW_BUILTIN_PROVIDER_API_KEY",
 	}
 	for _, k := range keys {
 		_ = os.Unsetenv(k)

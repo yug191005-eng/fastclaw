@@ -800,9 +800,9 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 		}
 	}
 
-	// Team Managers get the cross-Agent spawn_subagent tool. The runtime
-	// dispatcher still requires a trusted Team Room context on every call,
-	// so the same Manager cannot use this capability from an ordinary chat.
+	// Team Managers and Leaders get the cross-Agent spawn_subagent tool.
+	// Trusted runtime scope enforces the exact Manager→Leader→Worker edge,
+	// so neither coordinator can use it from an ordinary chat.
 	wireTeamSubagents(cfg, agentMgr, userID)
 
 	// Wire hook plugins onto each agent's HookRegistry. Per-agent

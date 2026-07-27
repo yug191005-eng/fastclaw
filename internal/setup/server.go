@@ -275,7 +275,7 @@ func (s *Server) Run(ctx context.Context) error {
 	mux.HandleFunc("GET /api/chats", auth(s.handleChats))
 	mux.HandleFunc("GET /api/chat/history", auth(s.handleChatHistory))
 
-	// Lightweight AgentTeams: user-owned Manager→Workers topology and a
+	// Lightweight AgentTeams: user-owned Manager→Team Leader→Workers topology and a
 	// native Web Team Room. All execution stays in the current FastClaw
 	// runtime; no external controller or Worker containers are involved.
 	mux.HandleFunc("GET /api/teams", auth(s.handleListTeams))

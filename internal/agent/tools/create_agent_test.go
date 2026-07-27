@@ -30,6 +30,7 @@ func ownerCreatorRegistry(t *testing.T) *Registry {
 	r.SetCallerIsAdmin(true)
 	r.SetCallerCanCreateOwnedAgent(true)
 	r.SetMessageSource("")
+	r.SetCurrentUserMessage("确认创建")
 	return r
 }
 
@@ -44,10 +45,17 @@ func validCreateAgentJSON() []byte {
 		"name":"Support Pro",
 		"description":"Bilingual support assistant",
 		"promptMode":"chatbot",
-		"files":{
-			"SOUL.md":"# Purpose\nResolve support questions.\n# Boundaries\nEscalate billing disputes.",
-			"IDENTITY.md":"# Identity\n- Name: Support Pro\n- Role: Support specialist",
-			"BOOTSTRAP.md":"Greet the customer briefly."
+		"design":{
+			"role":"Bilingual support specialist",
+			"purpose":"Resolve customer support questions accurately and efficiently.",
+			"audience":"Product customers",
+			"defaultLanguage":"Match the customer's language",
+			"tone":"Calm, empathetic, and concise",
+			"responsibilities":["Diagnose support questions","Provide actionable resolution steps"],
+			"operatingPrinciples":["Verify facts before answering","State assumptions explicitly"],
+			"boundaries":["Never invent account or billing data"],
+			"escalationRules":["Escalate billing disputes to a human specialist"],
+			"firstConversation":"Greet the customer briefly."
 		}
 	}`)
 }
@@ -79,6 +87,10 @@ func TestCreateAgentToolPersistsPersonalizedBundleAndInvalidates(t *testing.T) {
 	}
 	if string(st.bundle.Files["SOUL.md"]) == "" || string(st.bundle.Files["IDENTITY.md"]) == "" {
 		t.Fatalf("identity files missing: %#v", st.bundle.Files)
+	}
+	if !strings.Contains(string(st.bundle.Files["SOUL.md"]), "# Operating principles") ||
+		!strings.Contains(string(st.bundle.Files["SOUL.md"]), "# Boundaries") {
+		t.Fatalf("SOUL.md did not use the professional template: %s", st.bundle.Files["SOUL.md"])
 	}
 	if invalidated != "u_owner" {
 		t.Fatalf("invalidated %q, want owner", invalidated)
@@ -116,6 +128,10 @@ func TestCreateAgentToolFailsClosedForUntrustedTurns(t *testing.T) {
 		{name: "foreign userspace", setup: func(r *Registry) context.Context { r.SetOwnerUserID("u_viewer"); return ownerContext() }},
 		{name: "foreign agent owner", setup: func(r *Registry) context.Context { r.SetAgentOwnerUserID("u_other"); return ownerContext() }},
 		{name: "runtime source", setup: func(r *Registry) context.Context { r.SetMessageSource("cron"); return ownerContext() }},
+		{name: "missing explicit confirmation", setup: func(r *Registry) context.Context {
+			r.SetCurrentUserMessage("请帮我创建一个客服 Agent")
+			return ownerContext()
+		}},
 		{name: "delegated context", setup: func(r *Registry) context.Context { return WithAgentCreationBlocked(ownerContext()) }},
 		{name: "agent api key", setup: func(r *Registry) context.Context {
 			return auth.WithIdentity(context.Background(), auth.Identity{UserID: "u_owner", Role: users.RoleUser, AuthMethod: "apikey", APIKeyType: users.APIKeyTypeAgent})
@@ -141,17 +157,38 @@ func TestCreateAgentToolFailsClosedForUntrustedTurns(t *testing.T) {
 	}
 }
 
+func TestCreateAgentConfirmationRejectsNegationAndEmbeddedPhrase(t *testing.T) {
+	r := NewRegistry(t.TempDir(), t.TempDir())
+	for _, message := range []string{
+		"不要确认创建",
+		"我还没有确认创建",
+		"请先告诉我如何 confirm creation",
+		"帮我创建一个 Agent",
+	} {
+		r.SetCurrentUserMessage(message)
+		if r.HasExplicitAgentCreationConfirmation() {
+			t.Fatalf("message %q must not count as explicit confirmation", message)
+		}
+	}
+	for _, message := range []string{"确认创建", "确认创建！", "Confirm creation."} {
+		r.SetCurrentUserMessage(message)
+		if !r.HasExplicitAgentCreationConfirmation() {
+			t.Fatalf("message %q should count as explicit confirmation", message)
+		}
+	}
+}
+
 func TestCreateAgentToolValidatesFilesAndModel(t *testing.T) {
 	r := ownerCreatorRegistry(t)
 	st := &captureAgentBundleStore{}
 	RegisterCreateAgent(r, st, "u_owner", "openai/gpt-4o-mini", nil)
-	bad := []byte(`{"name":"Bad","model":"not-a-qualified-model","files":{"SOUL.md":"x","IDENTITY.md":"y"}}`)
+	bad := []byte(`{"name":"Bad","model":"not-a-qualified-model","design":{"role":"R","purpose":"P","responsibilities":["A"],"operatingPrinciples":["A","B"],"boundaries":["C"]}}`)
 	if _, err := r.GetFunc("create_agent")(ownerContext(), bad); err == nil {
 		t.Fatal("expected invalid model error")
 	}
-	missing := []byte(`{"name":"Bad","files":{"SOUL.md":"x"}}`)
+	missing := []byte(`{"name":"Bad","design":{"role":"R","purpose":"P","responsibilities":["A"],"operatingPrinciples":["A"],"boundaries":[]}}`)
 	if _, err := r.GetFunc("create_agent")(ownerContext(), missing); err == nil {
-		t.Fatal("expected missing IDENTITY.md error")
+		t.Fatal("expected incomplete professional design error")
 	}
 	if st.bundle != nil {
 		t.Fatal("invalid request reached persistence")

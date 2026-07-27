@@ -646,9 +646,12 @@ type TeamEntry struct {
 	Name        string `json:"name,omitempty"`
 	Description string `json:"description,omitempty"`
 
-	// ManagerAgentID and WorkerAgentIDs define the Manager→Workers topology
-	// for native AgentTeam rooms. Every ID must belong to the Team owner.
+	// ManagerAgentID, LeaderAgentID, and WorkerAgentIDs define the
+	// Manager→Team Leader→Workers topology for native AgentTeam rooms.
+	// Every ID must belong to the Team owner. Older two-level records omit
+	// LeaderAgentID and continue to run as Manager→Workers.
 	ManagerAgentID string   `json:"managerAgentId,omitempty"`
+	LeaderAgentID  string   `json:"leaderAgentId,omitempty"`
 	WorkerAgentIDs []string `json:"workerAgentIds,omitempty"`
 	MaxDelegations int      `json:"maxDelegations,omitempty"`
 
@@ -660,8 +663,8 @@ type TeamEntry struct {
 	GroupBehavior string   `json:"groupBehavior,omitempty"`
 }
 
-// ManagerID resolves the native manager, falling back to the legacy default
-// agent and then the first legacy member.
+// ManagerID resolves the global Manager, including the legacy IM routing
+// shape used before native Team Rooms.
 func (t TeamEntry) ManagerID() string {
 	if t.ManagerAgentID != "" {
 		return t.ManagerAgentID
@@ -675,28 +678,50 @@ func (t TeamEntry) ManagerID() string {
 	return ""
 }
 
+// LeaderID resolves the dedicated Team Leader. Older two-level Team records
+// omitted this field; for those only, the Manager remains the coordinator.
+func (t TeamEntry) LeaderID() string {
+	if t.LeaderAgentID != "" {
+		return t.LeaderAgentID
+	}
+	return t.ManagerID()
+}
+
+// HasDedicatedLeader distinguishes the new three-level topology from legacy
+// Manager→Workers records.
+func (t TeamEntry) HasDedicatedLeader() bool {
+	return t.LeaderAgentID != "" && t.LeaderAgentID != t.ManagerID()
+}
+
 // WorkerIDs resolves the native workers or derives them from legacy members.
 func (t TeamEntry) WorkerIDs() []string {
 	if len(t.WorkerAgentIDs) > 0 {
 		return append([]string(nil), t.WorkerAgentIDs...)
 	}
 	manager := t.ManagerID()
+	leader := t.LeaderID()
 	out := make([]string, 0, len(t.Agents))
 	for _, id := range t.Agents {
-		if id != "" && id != manager {
+		if id != "" && id != manager && id != leader {
 			out = append(out, id)
 		}
 	}
 	return out
 }
 
-// MemberIDs returns the manager followed by workers without duplicates.
+// MemberIDs returns Manager, Team Leader, then Workers without duplicates.
 func (t TeamEntry) MemberIDs() []string {
 	seen := map[string]bool{}
-	out := make([]string, 0, len(t.WorkerIDs())+1)
+	out := make([]string, 0, len(t.WorkerIDs())+2)
 	if manager := t.ManagerID(); manager != "" {
 		seen[manager] = true
 		out = append(out, manager)
+	}
+	if leader := t.LeaderID(); leader != "" {
+		if !seen[leader] {
+			seen[leader] = true
+			out = append(out, leader)
+		}
 	}
 	for _, id := range t.WorkerIDs() {
 		if id != "" && !seen[id] {

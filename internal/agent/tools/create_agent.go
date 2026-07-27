@@ -13,6 +13,7 @@ import (
 
 	"github.com/fastclaw-ai/fastclaw/internal/auth"
 	"github.com/fastclaw-ai/fastclaw/internal/config"
+	"github.com/fastclaw-ai/fastclaw/internal/creator"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
 	"github.com/fastclaw-ai/fastclaw/internal/users"
 )
@@ -20,17 +21,7 @@ import (
 const (
 	maxCreatedAgentName        = 80
 	maxCreatedAgentDescription = 1000
-	maxCreatedAgentFile        = 32 * 1024
-	maxCreatedAgentFilesTotal  = 64 * 1024
 )
-
-type createAgentFiles struct {
-	Soul      string `json:"SOUL.md"`
-	Identity  string `json:"IDENTITY.md"`
-	Bootstrap string `json:"BOOTSTRAP.md,omitempty"`
-	Agents    string `json:"AGENTS.md,omitempty"`
-	Tools     string `json:"TOOLS.md,omitempty"`
-}
 
 type agentCreationBlockedKey struct{}
 
@@ -48,11 +39,11 @@ func agentCreationBlocked(ctx context.Context) bool {
 }
 
 type createAgentArgs struct {
-	Name        string           `json:"name"`
-	Description string           `json:"description,omitempty"`
-	Model       string           `json:"model,omitempty"`
-	PromptMode  string           `json:"promptMode,omitempty"`
-	Files       createAgentFiles `json:"files"`
+	Name        string              `json:"name"`
+	Description string              `json:"description,omitempty"`
+	Model       string              `json:"model,omitempty"`
+	PromptMode  string              `json:"promptMode,omitempty"`
+	Design      creator.AgentDesign `json:"design"`
 }
 
 type createAgentResult struct {
@@ -91,26 +82,34 @@ func RegisterCreateAgent(r *Registry, st store.AgentBundleCreator, ownerUserID, 
 				"type": "string", "enum": []string{config.PromptModeAgent, config.PromptModeChatbot},
 				"description": "agent for tool-using autonomous work; chatbot for conversation-focused personas.",
 			},
-			"files": map[string]interface{}{
+			"design": map[string]interface{}{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]interface{}{
-					"SOUL.md":      map[string]interface{}{"type": "string", "description": "Personalized behavior, tone, principles, boundaries, and escalation rules."},
-					"IDENTITY.md":  map[string]interface{}{"type": "string", "description": "The Agent's name, role, specialization, audience, and scope; never the owner's profile."},
-					"BOOTSTRAP.md": map[string]interface{}{"type": "string", "description": "Optional concise first-conversation onboarding."},
-					"AGENTS.md":    map[string]interface{}{"type": "string", "description": "Optional orchestration guidance for an autonomous Agent."},
-					"TOOLS.md":     map[string]interface{}{"type": "string", "description": "Optional tool strategy and constraints; never credentials or invented access."},
+					"role":                  map[string]interface{}{"type": "string", "description": "Specific professional role of the Agent."},
+					"purpose":               map[string]interface{}{"type": "string", "description": "Concrete outcome this Agent exists to deliver."},
+					"audience":              map[string]interface{}{"type": "string", "description": "Who the Agent serves."},
+					"defaultLanguage":       map[string]interface{}{"type": "string", "description": "Language selection behavior."},
+					"tone":                  map[string]interface{}{"type": "string", "description": "Professional communication tone."},
+					"responsibilities":      stringArraySchema("Concrete recurring responsibilities."),
+					"operatingPrinciples":   stringArraySchema("Decision and execution principles; provide at least two."),
+					"boundaries":            stringArraySchema("Explicit limitations, prohibited behavior, and safety boundaries."),
+					"escalationRules":       stringArraySchema("When to ask, escalate, or stop."),
+					"outputStyle":           map[string]interface{}{"type": "string", "description": "Expected answer structure and level of detail."},
+					"firstConversation":     map[string]interface{}{"type": "string", "description": "Optional concise first-conversation onboarding."},
+					"toolGuidance":          stringArraySchema("Optional strategies and constraints for configured tools; never invent access."),
+					"orchestrationGuidance": stringArraySchema("Optional delegation/orchestration rules; never invent workers."),
 				},
-				"required": []string{"SOUL.md", "IDENTITY.md"},
+				"required": []string{"role", "purpose", "responsibilities", "operatingPrinciples", "boundaries"},
 			},
 		},
-		"required": []string{"name", "files"},
+		"required": []string{"name", "design"},
 	}
 
 	r.RegisterSerial("create_agent",
-		"Create one persistent private top-level FastClaw Agent with personalized identity files. "+
-			"Use only after the user has reviewed and explicitly approved the proposed configuration. "+
-			"This is not a temporary sub-agent. SOUL.md and IDENTITY.md are required; model is inherited when omitted.",
+		"Create one persistent private top-level FastClaw Agent from a structured professional design. "+
+			"Use only in a turn where the user explicitly confirms creation after reviewing the preview. "+
+			"The server renders canonical SOUL.md and IDENTITY.md files; model is inherited when omitted.",
 		parameters,
 		func(ctx context.Context, raw json.RawMessage) (string, error) {
 			if agentCreationBlocked(ctx) {
@@ -118,6 +117,9 @@ func RegisterCreateAgent(r *Registry, st store.AgentBundleCreator, ownerUserID, 
 			}
 			if !r.CanCreateOwnedAgent(ownerUserID) {
 				return "", errors.New("create_agent is available only in the owner's Agent Creator conversation")
+			}
+			if !r.HasExplicitAgentCreationConfirmation() {
+				return "", errors.New(`explicit user confirmation is required; ask the user to reply "确认创建" or "confirm creation" after reviewing the preview`)
 			}
 			ident, ok := auth.FromContext(ctx)
 			if !ok || ident.ReadOnly() || !ident.CanCreateAgent() || ident.EffectiveUserID() != ownerUserID {
@@ -140,23 +142,14 @@ func RegisterCreateAgent(r *Registry, st store.AgentBundleCreator, ownerUserID, 
 			if args.Model == "" {
 				args.Model = strings.TrimSpace(inheritedModel)
 			}
+			files, err := creator.RenderAgentFiles(args.Name, args.Design)
+			if err != nil {
+				return "", fmt.Errorf("invalid professional Agent design: %w", err)
+			}
 
 			id, err := newCreatedAgentID()
 			if err != nil {
 				return "", fmt.Errorf("generate agent id: %w", err)
-			}
-			files := map[string][]byte{
-				"SOUL.md":     []byte(args.Files.Soul),
-				"IDENTITY.md": []byte(args.Files.Identity),
-			}
-			if args.Files.Bootstrap != "" {
-				files["BOOTSTRAP.md"] = []byte(args.Files.Bootstrap)
-			}
-			if args.Files.Agents != "" {
-				files["AGENTS.md"] = []byte(args.Files.Agents)
-			}
-			if args.Files.Tools != "" {
-				files["TOOLS.md"] = []byte(args.Files.Tools)
 			}
 			defaults := map[string]interface{}{"promptMode": args.PromptMode}
 			if args.Model != "" {
@@ -225,28 +218,17 @@ func validateCreateAgentArgs(args *createAgentArgs) error {
 		return errors.New("model must use provider/model format")
 	}
 
-	files := map[string]*string{
-		"SOUL.md": &args.Files.Soul, "IDENTITY.md": &args.Files.Identity,
-		"BOOTSTRAP.md": &args.Files.Bootstrap, "AGENTS.md": &args.Files.Agents,
-		"TOOLS.md": &args.Files.Tools,
-	}
-	total := 0
-	for name, content := range files {
-		if !utf8.ValidString(*content) || strings.ContainsRune(*content, '\x00') {
-			return fmt.Errorf("%s must be valid UTF-8 text without NUL bytes", name)
-		}
-		if len(*content) > maxCreatedAgentFile {
-			return fmt.Errorf("%s is too large (max %d bytes)", name, maxCreatedAgentFile)
-		}
-		total += len(*content)
-	}
-	if strings.TrimSpace(args.Files.Soul) == "" || strings.TrimSpace(args.Files.Identity) == "" {
-		return errors.New("SOUL.md and IDENTITY.md are required")
-	}
-	if total > maxCreatedAgentFilesTotal {
-		return fmt.Errorf("identity files are too large in total (max %d bytes)", maxCreatedAgentFilesTotal)
+	if err := args.Design.NormalizeAndValidate(); err != nil {
+		return err
 	}
 	return nil
+}
+
+func stringArraySchema(description string) map[string]interface{} {
+	return map[string]interface{}{
+		"type": "array", "items": map[string]interface{}{"type": "string"},
+		"description": description,
+	}
 }
 
 func newCreatedAgentID() (string, error) {

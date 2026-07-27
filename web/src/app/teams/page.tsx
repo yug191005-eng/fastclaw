@@ -30,6 +30,7 @@ export default function TeamsPage() {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [managerId, setManagerId] = useState("");
+  const [leaderId, setLeaderId] = useState("");
   const [workerIds, setWorkerIds] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -39,7 +40,7 @@ export default function TeamsPage() {
     try {
       const [teamRows, agentRows] = await Promise.all([listTeams(), getAgents()]);
       setTeams(teamRows);
-      setAgents(agentRows.filter((agent) => agent.role !== "viewer"));
+      setAgents(agentRows.filter((agent) => agent.role !== "viewer" && !agent.id.startsWith("agt_creator_")));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load teams");
     } finally {
@@ -50,22 +51,24 @@ export default function TeamsPage() {
   useEffect(() => { void refresh(); }, []);
 
   const eligibleWorkers = useMemo(
-    () => agents.filter((agent) => agent.id !== managerId),
-    [agents, managerId],
+    () => agents.filter((agent) => agent.id !== managerId && agent.id !== leaderId),
+    [agents, managerId, leaderId],
   );
 
   const openCreate = () => {
     const first = agents[0]?.id || "";
+    const second = agents.find((agent) => agent.id !== first)?.id || "";
     setName("");
     setDescription("");
     setManagerId(first);
+    setLeaderId(second);
     setWorkerIds([]);
     setError("");
     setDialogOpen(true);
   };
 
   const submit = async () => {
-    if (!name.trim() || !managerId || workerIds.length === 0 || workerIds.length > maxWorkers) return;
+    if (!name.trim() || !managerId || !leaderId || managerId === leaderId || workerIds.length === 0 || workerIds.length > maxWorkers) return;
     setSaving(true);
     setError("");
     try {
@@ -73,6 +76,7 @@ export default function TeamsPage() {
         name: name.trim(),
         description: description.trim() || undefined,
         managerAgentId: managerId,
+        leaderAgentId: leaderId,
         workerAgentIds: workerIds,
       });
       setDialogOpen(false);
@@ -100,10 +104,10 @@ export default function TeamsPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Agent Teams</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Combine existing FastClaw Agents into a Manager-led collaboration room.
+            Organize existing FastClaw Agents as Manager → Team Leader → Workers.
           </p>
         </div>
-        <Button onClick={openCreate} disabled={agents.length < 2}>
+        <Button onClick={openCreate} disabled={agents.length < 3}>
           <Plus className="mr-2 h-4 w-4" /> Create team
         </Button>
       </div>
@@ -120,11 +124,11 @@ export default function TeamsPage() {
             <div className="mb-4 rounded-full bg-primary/10 p-4"><Network className="h-8 w-8 text-primary" /></div>
             <h2 className="text-lg font-medium">Build your first Agent Team</h2>
             <p className="mt-2 max-w-lg text-sm text-muted-foreground">
-              Choose one Manager and at least one Worker. The Manager delegates with a server-enforced Worker allowlist; no extra runtime or bot credentials are required.
+              The Manager owns the user outcome, the Team Leader plans and reviews team work, and Workers execute specialized tasks.
             </p>
-            {agents.length < 2 ? (
+            {agents.length < 3 ? (
               <Button className="mt-5" variant="outline" onClick={() => router.push("/agents/")}>
-                Create at least two Agents
+                Create at least three Agents
               </Button>
             ) : (
               <Button className="mt-5" onClick={openCreate}><Plus className="mr-2 h-4 w-4" />Create team</Button>
@@ -139,7 +143,7 @@ export default function TeamsPage() {
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <CardTitle>{team.name}</CardTitle>
-                    <CardDescription className="mt-1 line-clamp-2">{team.description || "Manager-led Agent collaboration"}</CardDescription>
+                    <CardDescription className="mt-1 line-clamp-2">{team.description || "Manager → Team Leader → Workers"}</CardDescription>
                   </div>
                   <Badge variant="secondary">{team.workers.length} Workers</Badge>
                 </div>
@@ -147,6 +151,7 @@ export default function TeamsPage() {
               <CardContent className="flex flex-1 flex-col gap-4">
                 <div className="space-y-2 text-sm">
                   <div className="flex items-center gap-2"><Bot className="h-4 w-4 text-primary" /><span className="text-muted-foreground">Manager</span><span className="font-medium">{team.manager.name}</span></div>
+                  <div className="flex items-center gap-2"><Bot className="h-4 w-4 text-primary" /><span className="text-muted-foreground">Team Leader</span><span className="font-medium">{team.leader.name}</span></div>
                   <div className="flex items-start gap-2"><Users className="mt-0.5 h-4 w-4 text-muted-foreground" /><span className="text-muted-foreground">Workers</span><span>{team.workers.map((worker) => worker.name).join(", ")}</span></div>
                 </div>
                 <div className="mt-auto flex gap-2">
@@ -163,16 +168,23 @@ export default function TeamsPage() {
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Create Agent Team</DialogTitle>
-            <DialogDescription>Members must be Agents you own. The Manager is the only Agent allowed to delegate.</DialogDescription>
+            <DialogDescription>Members must be Agents you own. Manager delegates only to the Team Leader; the Leader delegates only to Workers.</DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-2">
             <div className="space-y-2"><Label htmlFor="team-name">Name</Label><Input id="team-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="Product delivery" maxLength={80} /></div>
             <div className="space-y-2"><Label htmlFor="team-description">Description</Label><Textarea id="team-description" value={description} onChange={(event) => setDescription(event.target.value)} placeholder="What this team is responsible for" /></div>
             <div className="space-y-2">
               <Label htmlFor="team-manager">Manager</Label>
-              <select id="team-manager" className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm" value={managerId} onChange={(event) => { setManagerId(event.target.value); setWorkerIds((ids) => ids.filter((id) => id !== event.target.value)); }}>
+              <select id="team-manager" className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm" value={managerId} onChange={(event) => { const id = event.target.value; setManagerId(id); if (id === leaderId) setLeaderId(""); setWorkerIds((ids) => ids.filter((workerId) => workerId !== id)); }}>
                 <option value="">Select Manager</option>
                 {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+              </select>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="team-leader">Team Leader</Label>
+              <select id="team-leader" className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm" value={leaderId} onChange={(event) => { setLeaderId(event.target.value); setWorkerIds((ids) => ids.filter((id) => id !== event.target.value)); }}>
+                <option value="">Select Team Leader</option>
+                {agents.filter((agent) => agent.id !== managerId).map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
               </select>
             </div>
             <fieldset className="space-y-2">
@@ -188,7 +200,7 @@ export default function TeamsPage() {
             </fieldset>
           </div>
           {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
-          <DialogFooter><Button variant="outline" onClick={() => setDialogOpen(false)}>Cancel</Button><Button onClick={() => void submit()} disabled={saving || !name.trim() || !managerId || workerIds.length === 0 || workerIds.length > maxWorkers}>{saving ? "Creating…" : "Create and open room"}</Button></DialogFooter>
+          <DialogFooter><Button variant="outline" onClick={() => setDialogOpen(false)}>Cancel</Button><Button onClick={() => void submit()} disabled={saving || !name.trim() || !managerId || !leaderId || managerId === leaderId || workerIds.length === 0 || workerIds.length > maxWorkers}>{saving ? "Creating…" : "Create and open room"}</Button></DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

@@ -18,7 +18,7 @@ import {
 
 interface RoomItem {
   id: string;
-  kind: "user" | "manager" | "worker" | "status" | "error";
+  kind: "user" | "manager" | "leader" | "worker" | "status" | "error";
   agentId?: string;
   agentName?: string;
   content: string;
@@ -41,7 +41,7 @@ function parseWorkerId(args?: string): string | undefined {
 
 function historyItems(history: ChatHistoryMessage[], team: AgentTeam): RoomItem[] {
   const out: RoomItem[] = [];
-  const toolWorkers = new Map<string, string>();
+  const delegatedAgents = new Map<string, string>();
   history.forEach((message, index) => {
     if (message.role === "user" && message.content) {
       out.push({ id: `history-user-${index}`, kind: "user", content: message.content });
@@ -51,7 +51,7 @@ function historyItems(history: ChatHistoryMessage[], team: AgentTeam): RoomItem[
       for (const call of message.toolCalls || []) {
         if (call.name === "spawn_subagent") {
           const workerId = parseWorkerId(call.arguments);
-          if (workerId) toolWorkers.set(call.id, workerId);
+          if (workerId) delegatedAgents.set(call.id, workerId);
         }
       }
       if (message.content) {
@@ -60,10 +60,11 @@ function historyItems(history: ChatHistoryMessage[], team: AgentTeam): RoomItem[
       return;
     }
     if (message.role === "tool" && message.content) {
-      const workerId = message.toolCallId ? toolWorkers.get(message.toolCallId) : undefined;
-      if (!workerId) return;
-      const worker = team.workers.find((row) => row.id === workerId);
-      out.push({ id: `history-worker-${index}`, kind: message.metadata?.error ? "error" : "worker", agentId: workerId, agentName: worker?.name || workerId, content: message.content });
+      const delegatedId = message.toolCallId ? delegatedAgents.get(message.toolCallId) : undefined;
+      if (!delegatedId) return;
+      const isLeader = delegatedId === team.leader.id;
+      const worker = team.workers.find((row) => row.id === delegatedId);
+      out.push({ id: `history-delegated-${index}`, kind: message.metadata?.error ? "error" : isLeader ? "leader" : "worker", agentId: delegatedId, agentName: isLeader ? team.leader.name : worker?.name || delegatedId, content: message.content });
     }
   });
   return out;
@@ -89,7 +90,7 @@ export function TeamRoomScreen() {
   const header = useMemo(() => team ? (
     <div className="flex min-w-0 items-center gap-2">
       <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Back to Teams" onClick={() => router.push("/teams/")}><ChevronLeft className="h-4 w-4" /></Button>
-      <div className="min-w-0"><p className="truncate text-sm font-medium">{team.name}</p><p className="truncate text-xs text-muted-foreground">Team Room · Manager {team.manager.name}</p></div>
+      <div className="min-w-0"><p className="truncate text-sm font-medium">{team.name}</p><p className="truncate text-xs text-muted-foreground">Team Room · Manager {team.manager.name} · Leader {team.leader.name}</p></div>
     </div>
   ) : null, [router, team]);
   usePageHeader(header, [header]);
@@ -141,6 +142,23 @@ export function TeamRoomScreen() {
         if (id) return current.map((item) => item.id === id ? { ...item, content } : item);
         return [...current, { id: `manager-final-${Date.now()}-${sequence.current++}`, kind: "manager", agentId: team.manager.id, agentName: team.manager.name, content }];
       });
+      return;
+    }
+    if (event.type === "team_leader_started") {
+      const status = `${team.leader.name} started coordinating: ${event.data?.task || "team objective"}`;
+      setAnnouncement(status);
+      append({ kind: "status", agentId: team.leader.id, agentName: team.leader.name, content: status });
+      return;
+    }
+    if (event.type === "team_leader_completed") {
+      setAnnouncement(`${team.leader.name} completed team coordination.`);
+      append({ kind: "leader", agentId: team.leader.id, agentName: team.leader.name, content: event.data?.content || "Team coordination completed" });
+      return;
+    }
+    if (event.type === "team_leader_failed") {
+      const failure = event.data?.message || "Team Leader failed";
+      setAnnouncement(`${team.leader.name} failed: ${failure}`);
+      append({ kind: "error", agentId: team.leader.id, agentName: team.leader.name, content: failure });
       return;
     }
     if (event.type === "team_worker_started") {
@@ -221,6 +239,7 @@ export function TeamRoomScreen() {
       <div className="border-b px-4 py-3">
         <div className="mx-auto flex max-w-5xl flex-wrap items-center gap-2">
           <Badge className="gap-1"><Bot className="h-3 w-3" />Manager · {team.manager.name}</Badge>
+          <Badge variant="secondary" className="gap-1"><Bot className="h-3 w-3" />Team Leader · {team.leader.name}</Badge>
           {team.workers.map((worker) => <Badge key={worker.id} variant="secondary" className="gap-1"><Users className="h-3 w-3" />{worker.name}</Badge>)}
           <span className="ml-auto text-xs text-muted-foreground">Max {team.maxDelegations} delegations per turn</span>
         </div>
@@ -241,10 +260,10 @@ export function TeamRoomScreen() {
         <div className="mx-auto max-w-4xl">
           {error && <p className="mb-2 text-xs text-destructive" role="alert">{error}</p>}
           <div className="flex items-end gap-2 rounded-xl border bg-card p-2 shadow-sm">
-            <Textarea ref={inputRef} aria-label="Message Team Manager" value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={(event) => { if (event.nativeEvent.isComposing) return; if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); } }} placeholder={`Send a task to Manager ${team.manager.name}…`} className="max-h-40 min-h-11 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0" disabled={running} />
+            <Textarea ref={inputRef} aria-label="Message Team Manager" value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={(event) => { if (event.nativeEvent.isComposing) return; if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); } }} placeholder={`Send an outcome to Manager ${team.manager.name}…`} className="max-h-40 min-h-11 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0" disabled={running} />
             {running ? <Button size="icon" variant="outline" aria-label="Stop team run" onClick={stop}><Square className="h-4 w-4" /></Button> : <Button size="icon" aria-label="Send to Manager" disabled={!message.trim()} onClick={() => void send()}><Send className="h-4 w-4" /></Button>}
           </div>
-          <p className="mt-2 text-center text-xs text-muted-foreground">Messages go to the Manager. Server-side policy limits delegation to this Team&apos;s Workers.</p>
+          <p className="mt-2 text-center text-xs text-muted-foreground">Manager delegates only to the Team Leader; the Leader delegates only to this Team&apos;s Workers.</p>
         </div>
       </div>
     </div>
@@ -252,7 +271,7 @@ export function TeamRoomScreen() {
 }
 
 function NetworkIntro({ team }: { team: AgentTeam }) {
-  return <><div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-primary/10"><Users className="h-5 w-5 text-primary" /></div><h2 className="font-medium">{team.name} is ready</h2><p className="mt-1 text-sm text-muted-foreground">Describe an outcome. {team.manager.name} will choose and coordinate the right Workers, then return a consolidated result.</p></>;
+  return <><div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-primary/10"><Users className="h-5 w-5 text-primary" /></div><h2 className="font-medium">{team.name} is ready</h2><p className="mt-1 text-sm text-muted-foreground">Describe an outcome. {team.manager.name} will brief {team.leader.name}; the Leader will coordinate Workers and return a reviewed result for the Manager&apos;s final answer.</p></>;
 }
 
 function RoomBubble({ item }: { item: RoomItem }) {
@@ -262,7 +281,7 @@ function RoomBubble({ item }: { item: RoomItem }) {
   return <div className={`flex gap-3 ${isUser ? "justify-end" : "justify-start"}`} role={isError ? "alert" : undefined}>
     {!isUser && <div className={`mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full ${item.kind === "worker" ? "bg-cyan-500/15 text-cyan-600" : isError ? "bg-destructive/15 text-destructive" : "bg-primary/15 text-primary"}`}>{item.kind === "worker" ? <Users className="h-4 w-4" /> : <Bot className="h-4 w-4" />}</div>}
     <div className={`max-w-[85%] rounded-2xl px-4 py-3 ${isUser ? "bg-primary text-primary-foreground" : isError ? "border border-destructive/30 bg-destructive/10" : "border bg-card"}`}>
-      {!isUser && item.agentName && <div className="mb-1 flex items-center gap-2 text-xs font-medium"><span>{item.agentName}</span><Badge variant="outline" className="h-5 px-1.5 text-[10px]">{item.kind === "worker" ? "Worker" : "Manager"}</Badge></div>}
+      {!isUser && item.agentName && <div className="mb-1 flex items-center gap-2 text-xs font-medium"><span>{item.agentName}</span><Badge variant="outline" className="h-5 px-1.5 text-[10px]">{item.kind === "worker" ? "Worker" : item.kind === "leader" ? "Team Leader" : "Manager"}</Badge></div>}
       {isUser ? <p className="whitespace-pre-wrap text-sm">{item.content}</p> : <ChatMarkdown text={item.content} />}
     </div>
     {isUser && <div className="mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-muted"><User className="h-4 w-4" /></div>}
