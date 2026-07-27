@@ -943,6 +943,7 @@ func (d *DBStore) migrateTeamFlowColumns(ctx context.Context) error {
 	}{
 		{"team_projects", "iteration_template", `ALTER TABLE team_projects ADD COLUMN iteration_template TEXT NOT NULL DEFAULT ''`},
 		{"team_tasks", "revision_feedback", `ALTER TABLE team_tasks ADD COLUMN revision_feedback TEXT NOT NULL DEFAULT ''`},
+		{"team_outbox", "last_error", `ALTER TABLE team_outbox ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`},
 	}
 	for _, column := range columns {
 		has, err := d.tableHasColumn(ctx, column.table, column.name)
@@ -1830,6 +1831,7 @@ func (d *DBStore) migrationSQL() []string {
 			locked_by TEXT NOT NULL DEFAULT '',
 			locked_until TIMESTAMP,
 			delivered_at TIMESTAMP,
+			last_error TEXT NOT NULL DEFAULT '',
 			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			PRIMARY KEY (event_id, destination),
 			FOREIGN KEY (event_id) REFERENCES team_events(id) ON DELETE CASCADE

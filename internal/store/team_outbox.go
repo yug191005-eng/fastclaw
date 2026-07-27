@@ -5,10 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
-const teamOutboxDeliveryColumns = `o.event_id,o.destination,o.payload,o.delivery_status,o.retry_count,o.available_at,o.locked_by,o.locked_until,o.delivered_at,o.created_at,p.user_id,p.team_id,e.project_id,e.task_id,e.event_type,e.actor_agent_id,e.idempotency_key,e.sequence`
+const teamOutboxDeliveryColumns = `o.event_id,o.destination,o.payload,o.delivery_status,o.retry_count,o.available_at,o.locked_by,o.locked_until,o.delivered_at,o.last_error,o.created_at,p.user_id,p.team_id,e.project_id,e.task_id,e.event_type,e.actor_agent_id,e.idempotency_key,e.sequence`
 
 func scanTeamOutboxDelivery(scanner interface{ Scan(...any) error }) (TeamOutboxDelivery, error) {
 	var delivery TeamOutboxDelivery
@@ -16,7 +17,7 @@ func scanTeamOutboxDelivery(scanner interface{ Scan(...any) error }) (TeamOutbox
 	var lockedUntil, deliveredAt sql.NullTime
 	err := scanner.Scan(&delivery.EventID, &delivery.Destination, &payload,
 		&delivery.DeliveryStatus, &delivery.RetryCount, &delivery.AvailableAt,
-		&delivery.LockedBy, &lockedUntil, &deliveredAt, &delivery.CreatedAt,
+		&delivery.LockedBy, &lockedUntil, &deliveredAt, &delivery.LastError, &delivery.CreatedAt,
 		&delivery.UserID, &delivery.TeamID, &delivery.ProjectID, &delivery.TaskID,
 		&delivery.EventType, &delivery.ActorAgentID, &delivery.IdempotencyKey,
 		&delivery.Sequence)
@@ -31,6 +32,42 @@ func scanTeamOutboxDelivery(scanner interface{ Scan(...any) error }) (TeamOutbox
 		delivery.DeliveredAt = &deliveredAt.Time
 	}
 	return delivery, nil
+}
+
+func (d *DBStore) ListTeamOutboxByTeam(ctx context.Context, userID, teamID, deliveryStatus string, limit int) ([]TeamOutboxDelivery, error) {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(teamID) == "" {
+		return nil, errors.New("store: user id and team id are required")
+	}
+	if deliveryStatus != "" && deliveryStatus != "pending" && deliveryStatus != "processing" && deliveryStatus != "delivered" && deliveryStatus != "failed" {
+		return nil, fmt.Errorf("store: unsupported Team outbox delivery status %q", deliveryStatus)
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	query := fmt.Sprintf(`SELECT %s FROM team_outbox o JOIN team_events e ON e.id=o.event_id JOIN team_projects p ON p.id=e.project_id WHERE p.user_id=%s AND p.team_id=%s`, teamOutboxDeliveryColumns, d.ph(1), d.ph(2))
+	args := []any{userID, teamID}
+	next := 3
+	if deliveryStatus != "" {
+		query += fmt.Sprintf(` AND o.delivery_status=%s`, d.ph(next))
+		args = append(args, deliveryStatus)
+		next++
+	}
+	query += fmt.Sprintf(` ORDER BY o.created_at DESC,e.sequence DESC LIMIT %s`, d.ph(next))
+	args = append(args, limit)
+	rows, err := d.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]TeamOutboxDelivery, 0)
+	for rows.Next() {
+		delivery, err := scanTeamOutboxDelivery(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, delivery)
+	}
+	return out, rows.Err()
 }
 
 // ClaimTeamOutbox atomically fences eligible rows for one dispatcher batch.
@@ -112,7 +149,7 @@ func (d *DBStore) RenewTeamOutbox(ctx context.Context, eventID, destination, cla
 }
 
 func (d *DBStore) AckTeamOutbox(ctx context.Context, eventID, destination, claimToken string, deliveredAt time.Time) (bool, error) {
-	res, err := d.db.ExecContext(ctx, fmt.Sprintf(`UPDATE team_outbox SET delivery_status='delivered',delivered_at=%s,locked_by='',locked_until=NULL WHERE event_id=%s AND destination=%s AND delivery_status='processing' AND locked_by=%s`, d.ph(1), d.ph(2), d.ph(3), d.ph(4)), deliveredAt.UTC(), eventID, destination, claimToken)
+	res, err := d.db.ExecContext(ctx, fmt.Sprintf(`UPDATE team_outbox SET delivery_status='delivered',delivered_at=%s,locked_by='',locked_until=NULL,last_error='' WHERE event_id=%s AND destination=%s AND delivery_status='processing' AND locked_by=%s`, d.ph(1), d.ph(2), d.ph(3), d.ph(4)), deliveredAt.UTC(), eventID, destination, claimToken)
 	if err != nil {
 		return false, err
 	}
@@ -120,12 +157,28 @@ func (d *DBStore) AckTeamOutbox(ctx context.Context, eventID, destination, claim
 	return n == 1, err
 }
 
-func (d *DBStore) RetryTeamOutbox(ctx context.Context, eventID, destination, claimToken string, availableAt time.Time, terminal bool) (bool, error) {
+func (d *DBStore) RetryTeamOutbox(ctx context.Context, eventID, destination, claimToken string, availableAt time.Time, terminal bool, lastError string) (bool, error) {
 	status := "pending"
 	if terminal {
 		status = "failed"
 	}
-	res, err := d.db.ExecContext(ctx, fmt.Sprintf(`UPDATE team_outbox SET delivery_status=%s,retry_count=retry_count+1,available_at=%s,locked_by='',locked_until=NULL WHERE event_id=%s AND destination=%s AND delivery_status='processing' AND locked_by=%s`, d.ph(1), d.ph(2), d.ph(3), d.ph(4), d.ph(5)), status, availableAt.UTC(), eventID, destination, claimToken)
+	res, err := d.db.ExecContext(ctx, fmt.Sprintf(`UPDATE team_outbox SET delivery_status=%s,retry_count=retry_count+1,available_at=%s,locked_by='',locked_until=NULL,delivered_at=NULL,last_error=%s WHERE event_id=%s AND destination=%s AND delivery_status='processing' AND locked_by=%s`, d.ph(1), d.ph(2), d.ph(3), d.ph(4), d.ph(5), d.ph(6)), status, availableAt.UTC(), lastError, eventID, destination, claimToken)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// RequeueTeamOutbox returns one owner-scoped failed delivery to the pending
+// queue. The tenant and Team predicates are part of the UPDATE so a stale or
+// forged control-plane request can never requeue another Team's delivery.
+func (d *DBStore) RequeueTeamOutbox(ctx context.Context, userID, teamID, eventID, destination string, availableAt time.Time) (bool, error) {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(teamID) == "" || strings.TrimSpace(eventID) == "" || strings.TrimSpace(destination) == "" {
+		return false, errors.New("store: user id, team id, event id, and destination are required")
+	}
+	query := fmt.Sprintf(`UPDATE team_outbox SET delivery_status='pending',retry_count=0,available_at=%s,locked_by='',locked_until=NULL,delivered_at=NULL,last_error='' WHERE event_id=%s AND destination=%s AND delivery_status='failed' AND EXISTS (SELECT 1 FROM team_events e JOIN team_projects p ON p.id=e.project_id WHERE e.id=team_outbox.event_id AND p.user_id=%s AND p.team_id=%s)`, d.ph(1), d.ph(2), d.ph(3), d.ph(4), d.ph(5))
+	res, err := d.db.ExecContext(ctx, query, availableAt.UTC(), eventID, destination, userID, teamID)
 	if err != nil {
 		return false, err
 	}

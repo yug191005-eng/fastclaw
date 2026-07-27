@@ -285,6 +285,16 @@ func (s *Server) Run(ctx context.Context) error {
 	mux.HandleFunc("DELETE /api/teams/{id}", auth(s.handleDeleteTeam))
 	mux.HandleFunc("GET /api/teams/{id}/room", auth(s.handleGetTeamRoom))
 	mux.HandleFunc("POST /api/teams/{id}/room/stream", auth(s.handleTeamRoomStream))
+
+	// Durable Team workflow control plane. Unlike the process-local Team Room,
+	// these endpoints are safe across replicas because mutations use DB CAS and
+	// delivery uses leased transactional Outbox rows.
+	mux.HandleFunc("GET /api/teams/{id}/projects", auth(s.handleListTeamProjects))
+	mux.HandleFunc("GET /api/teams/{id}/projects/{projectId}", auth(s.handleGetTeamProject))
+	mux.HandleFunc("GET /api/teams/{id}/projects/{projectId}/events", auth(s.handleListTeamProjectEvents))
+	mux.HandleFunc("POST /api/teams/{id}/projects/{projectId}/transition", auth(s.handleTransitionTeamProject))
+	mux.HandleFunc("GET /api/teams/{id}/outbox", auth(s.handleListTeamOutbox))
+	mux.HandleFunc("POST /api/teams/{id}/outbox/{eventId}/retry", auth(s.handleRetryTeamOutbox))
 	mux.HandleFunc("GET /api/chat/todo", auth(s.handleChatTodo))
 	mux.HandleFunc("GET /api/chat/sessions", auth(s.handleChatSessions))
 	mux.HandleFunc("PUT /api/chat/sessions/{key}", auth(s.handleRenameSession))

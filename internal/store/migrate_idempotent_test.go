@@ -57,6 +57,7 @@ func TestMigrateIdempotentOnFreshInstall(t *testing.T) {
 	missing(t, "sessions", "chat_id", true)
 	missing(t, "team_projects", "iteration_template", true)
 	missing(t, "team_tasks", "revision_feedback", true)
+	missing(t, "team_outbox", "last_error", true)
 
 	// Spot-check that the indexes exist (the migrators all flow
 	// through CREATE INDEX IF NOT EXISTS, so missing index would mean

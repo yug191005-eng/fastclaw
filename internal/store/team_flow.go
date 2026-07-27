@@ -97,6 +97,7 @@ type TeamOutboxRecord struct {
 	LockedBy       string          `json:"lockedBy,omitempty"`
 	LockedUntil    *time.Time      `json:"lockedUntil,omitempty"`
 	DeliveredAt    *time.Time      `json:"deliveredAt,omitempty"`
+	LastError      string          `json:"lastError,omitempty"`
 	CreatedAt      time.Time       `json:"createdAt"`
 }
 
@@ -807,7 +808,7 @@ func (d *DBStore) ListTeamOutbox(ctx context.Context, userID, deliveryStatus str
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	query := fmt.Sprintf(`SELECT o.event_id,o.destination,o.payload,o.delivery_status,o.retry_count,o.available_at,o.locked_by,o.locked_until,o.delivered_at,o.created_at FROM team_outbox o JOIN team_events e ON e.id=o.event_id JOIN team_projects p ON p.id=e.project_id WHERE p.user_id=%s`, d.ph(1))
+	query := fmt.Sprintf(`SELECT o.event_id,o.destination,o.payload,o.delivery_status,o.retry_count,o.available_at,o.locked_by,o.locked_until,o.delivered_at,o.last_error,o.created_at FROM team_outbox o JOIN team_events e ON e.id=o.event_id JOIN team_projects p ON p.id=e.project_id WHERE p.user_id=%s`, d.ph(1))
 	args := []any{userID}
 	next := 2
 	if deliveryStatus != "" {
@@ -827,7 +828,7 @@ func (d *DBStore) ListTeamOutbox(ctx context.Context, userID, deliveryStatus str
 		var o TeamOutboxRecord
 		var payload string
 		var lockedUntil, deliveredAt sql.NullTime
-		if err := rows.Scan(&o.EventID, &o.Destination, &payload, &o.DeliveryStatus, &o.RetryCount, &o.AvailableAt, &o.LockedBy, &lockedUntil, &deliveredAt, &o.CreatedAt); err != nil {
+		if err := rows.Scan(&o.EventID, &o.Destination, &payload, &o.DeliveryStatus, &o.RetryCount, &o.AvailableAt, &o.LockedBy, &lockedUntil, &deliveredAt, &o.LastError, &o.CreatedAt); err != nil {
 			return nil, err
 		}
 		o.Payload = json.RawMessage(payload)

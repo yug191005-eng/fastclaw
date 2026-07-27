@@ -166,10 +166,12 @@ type Store interface {
 	ListTeamLoopIterations(ctx context.Context, userID, projectID string) ([]TeamLoopIterationRecord, error)
 	ListTeamEvents(ctx context.Context, userID, projectID string, afterSequence int64) ([]TeamEventRecord, error)
 	ListTeamOutbox(ctx context.Context, userID, deliveryStatus string, limit int) ([]TeamOutboxRecord, error)
+	ListTeamOutboxByTeam(ctx context.Context, userID, teamID, deliveryStatus string, limit int) ([]TeamOutboxDelivery, error)
 	ClaimTeamOutbox(ctx context.Context, destination, claimToken string, now time.Time, lease time.Duration, limit int) ([]TeamOutboxDelivery, error)
 	RenewTeamOutbox(ctx context.Context, eventID, destination, claimToken string, lockedUntil time.Time) (bool, error)
 	AckTeamOutbox(ctx context.Context, eventID, destination, claimToken string, deliveredAt time.Time) (bool, error)
-	RetryTeamOutbox(ctx context.Context, eventID, destination, claimToken string, availableAt time.Time, terminal bool) (bool, error)
+	RetryTeamOutbox(ctx context.Context, eventID, destination, claimToken string, availableAt time.Time, terminal bool, lastError string) (bool, error)
+	RequeueTeamOutbox(ctx context.Context, userID, teamID, eventID, destination string, availableAt time.Time) (bool, error)
 
 	// --- Session messages (append-only per-turn archive) ---
 	//

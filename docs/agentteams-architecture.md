@@ -53,6 +53,25 @@ Leader evaluation, and an explicit continue/stop decision rather than a raw LLM
 call. `maxIterations` bounds these complete business iterations; Agent runtime
 tool-iteration and wall-time limits independently bound each model turn.
 
+## Durable workflow control plane
+
+Authenticated owner-scoped HTTP endpoints expose Team Projects, complete
+Project snapshots (Tasks, dependencies, and Loop iterations), event timeline
+pagination, and Team Outbox deliveries. Human mutations are deliberately narrow:
+pause, resume, and cancel require an expected Project version and call
+`teamflow.Service`; failed delivery retry is atomically restricted to the
+owner/Team and clears the prior lease, retry count, and dead-letter reason.
+Agent-scoped API keys cannot access this control plane.
+
+Resume writes a `project_resumed` Outbox event in the same transaction as the
+Project CAS. The dispatcher re-runs ready-task reconciliation from persisted
+state, so a process exit between resume and synchronous promotion cannot strand
+pending DAG nodes. These durable endpoints are safe across gateway replicas;
+the interactive in-process Team Room retains its explicit single-replica gate.
+
+See [Durable AgentTeam delivery roadmap](durable-agentteam-roadmap.md) for the
+remaining UI, reliability, PostgreSQL, observability, and Matrix milestones.
+
 ## Runtime mapping
 
 | Open-source AgentTeams | FastClaw lightweight runtime |

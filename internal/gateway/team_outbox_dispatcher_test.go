@@ -197,3 +197,50 @@ func TestOutboxRevisionAssignmentIncludesFeedback(t *testing.T) {
 		t.Fatalf("revision session key = %q", assignment.SessionKey)
 	}
 }
+
+func TestProjectResumedOutboxReconcilesPendingTasksWithoutAgentRuntime(t *testing.T) {
+	db, err := store.NewDBStore("sqlite", "file::memory:?cache=shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateUser(ctx, &store.UserRecord{
+		ID: "u_resume", Username: "u_resume", Email: "u_resume@example.test", PasswordHash: "x",
+		Role: "user", Status: "active", AgentQuota: -1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	event := func(key, eventType string) store.TeamTransitionEvent {
+		return store.TeamTransitionEvent{ActorAgentID: "human:u_resume", EventType: eventType, Payload: []byte(`{}`), IdempotencyKey: key}
+	}
+	project := &store.TeamProjectRecord{ID: "project-resume", UserID: "u_resume", TeamID: "team", Mode: "DAG", Goal: "goal"}
+	if err := db.CreateTeamProject(ctx, project, event("resume:create", "project_created")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.TransitionTeamProject(ctx, store.TeamProjectTransition{
+		UserID: "u_resume", ProjectID: project.ID, ExpectedStatus: "draft", ExpectedVersion: 1,
+		NewStatus: "active", Event: event("resume:active", "project_resumed"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task := &store.TeamTaskRecord{ID: "task-resume", UserID: "u_resume", ProjectID: project.ID, Specification: "work"}
+	if err := db.CreateTeamTask(ctx, task, event("resume:task", "task_created")); err != nil {
+		t.Fatal(err)
+	}
+
+	d := &TeamOutboxDispatcher{store: db, flow: teamflow.New(db)}
+	if err := d.dispatch(ctx, store.TeamOutboxDelivery{
+		TeamOutboxRecord: store.TeamOutboxRecord{EventID: "resume-event"},
+		UserID:           "u_resume", TeamID: "team", ProjectID: project.ID, EventType: "project_resumed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := db.GetTeamTask(ctx, "u_resume", project.ID, task.ID)
+	if err != nil || updated.Status != teamflow.TaskReady {
+		t.Fatalf("task after resume reconciliation = %#v, err=%v", updated, err)
+	}
+}

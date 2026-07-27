@@ -256,3 +256,61 @@ func TestTeamTaskRevisionPersistsFeedbackAndAssignee(t *testing.T) {
 		t.Fatalf("revision -> running: %v", err)
 	}
 }
+
+func TestTeamOutboxFailureListingAndOwnerScopedRequeue(t *testing.T) {
+	db := openTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+	seedTeamFlowProject(t, db, "project-outbox-control", "DAG", "active")
+
+	now := time.Now().UTC()
+	claimed, err := db.ClaimTeamOutbox(ctx, "local", "control-claim", now, time.Minute, 1)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim = %v, err=%v", claimed, err)
+	}
+	eventID := claimed[0].EventID
+	if ok, err := db.RetryTeamOutbox(ctx, eventID, "local", "control-claim", now.Add(time.Minute), true, "worker unavailable"); err != nil || !ok {
+		t.Fatalf("terminal retry = %v, err=%v", ok, err)
+	}
+
+	failed, err := db.ListTeamOutboxByTeam(ctx, "u_team_flow", "team", "failed", 100)
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("failed deliveries = %v, err=%v", failed, err)
+	}
+	if failed[0].EventID != eventID || failed[0].LastError != "worker unavailable" || failed[0].RetryCount != 1 {
+		t.Fatalf("failed delivery = %#v", failed[0])
+	}
+	legacy, err := db.ListTeamOutbox(ctx, "u_team_flow", "failed", 100)
+	if err != nil || len(legacy) != 1 || legacy[0].LastError != "worker unavailable" {
+		t.Fatalf("owner failed deliveries = %v, err=%v", legacy, err)
+	}
+
+	for _, scope := range []struct{ userID, teamID string }{
+		{"other-user", "team"},
+		{"u_team_flow", "other-team"},
+	} {
+		if ok, err := db.RequeueTeamOutbox(ctx, scope.userID, scope.teamID, eventID, "local", now); err != nil || ok {
+			t.Fatalf("cross-scope requeue(%q,%q) = %v, err=%v", scope.userID, scope.teamID, ok, err)
+		}
+	}
+	if ok, err := db.RequeueTeamOutbox(ctx, "u_team_flow", "team", eventID, "local", now); err != nil || !ok {
+		t.Fatalf("owner requeue = %v, err=%v", ok, err)
+	}
+	pending, err := db.ListTeamOutboxByTeam(ctx, "u_team_flow", "team", "pending", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requeued *TeamOutboxDelivery
+	for i := range pending {
+		if pending[i].EventID == eventID {
+			requeued = &pending[i]
+			break
+		}
+	}
+	if requeued == nil || requeued.RetryCount != 0 || requeued.LastError != "" || requeued.LockedBy != "" || requeued.DeliveredAt != nil {
+		t.Fatalf("requeued delivery = %#v", requeued)
+	}
+	if ok, err := db.RequeueTeamOutbox(ctx, "u_team_flow", "team", eventID, "local", now); err != nil || ok {
+		t.Fatalf("non-failed requeue = %v, err=%v", ok, err)
+	}
+}

@@ -100,7 +100,7 @@ func (d *TeamOutboxDispatcher) processNext(ctx context.Context) {
 	var permanent permanentTeamDeliveryError
 	terminal := errors.As(err, &permanent) || delivery.RetryCount+1 >= teamOutboxMaxRetries
 	availableAt := time.Now().Add(teamOutboxBackoff(delivery.RetryCount + 1))
-	released, retryErr := d.store.RetryTeamOutbox(ctx, delivery.EventID, delivery.Destination, token, availableAt, terminal)
+	released, retryErr := d.store.RetryTeamOutbox(ctx, delivery.EventID, delivery.Destination, token, availableAt, terminal, err.Error())
 	if retryErr != nil || !released {
 		slog.Warn("retry Team outbox failed", "event", delivery.EventID, "released", released, "error", retryErr)
 		return
@@ -199,10 +199,37 @@ func (d *TeamOutboxDispatcher) deliverWithHeartbeat(parent context.Context, deli
 
 func (d *TeamOutboxDispatcher) dispatch(ctx context.Context, delivery store.TeamOutboxDelivery) error {
 	switch delivery.EventType {
-	case "task_ready", "task_delegated", "task_revision", "task_submitted", "task_blocked", "task_interrupted", "task_accepted":
+	case "project_resumed", "task_ready", "task_delegated", "task_revision", "task_submitted", "task_blocked", "task_interrupted", "task_accepted":
 	default:
 		return nil // durable timeline is sufficient for non-wakeup events
 	}
+
+	// Acceptance and resume are durable recovery triggers for DAG promotion.
+	// Reconcile before resolving runtime topology: this state-only repair must
+	// remain available even when no Agent turn is needed (project_resumed).
+	if delivery.EventType == "task_accepted" || delivery.EventType == "project_resumed" {
+		project, err := d.store.GetTeamProject(ctx, delivery.UserID, delivery.ProjectID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("load project before reconciliation: %w", err)
+		}
+		if project.Status != teamflow.ProjectActive {
+			return nil
+		}
+		flow := d.flow
+		if flow == nil {
+			flow = teamflow.New(d.store)
+		}
+		if _, err := flow.PromoteReadyTasks(ctx, delivery.UserID, delivery.ProjectID, teamOutboxDestination, "outbox:"+delivery.EventID+":reconcile"); err != nil {
+			return fmt.Errorf("reconcile ready tasks: %w", err)
+		}
+		if delivery.EventType == "project_resumed" {
+			return nil
+		}
+	}
+
 	space, err := d.gateway.UserSpaceForCtx(ctx, delivery.UserID)
 	if err != nil {
 		return fmt.Errorf("load user space: %w", err)
@@ -240,29 +267,6 @@ func (d *TeamOutboxDispatcher) dispatch(ctx context.Context, delivery store.Team
 		UserID: delivery.UserID, TeamID: delivery.TeamID, TeamName: teamName, RoomID: "main",
 		Manager: member(managerID), Leader: member(leaderID), Workers: runtimeWorkers,
 	})
-
-	// Acceptance is itself the durable recovery trigger for DAG promotion.
-	// If the process died after accepting but before synchronous promotion,
-	// this delivery remains retryable until reconciliation succeeds.
-	if delivery.EventType == "task_accepted" {
-		project, err := d.store.GetTeamProject(ctx, delivery.UserID, delivery.ProjectID)
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("load project before reconciliation: %w", err)
-		}
-		if project.Status != teamflow.ProjectActive {
-			return nil
-		}
-		flow := d.flow
-		if flow == nil {
-			flow = teamflow.New(d.store)
-		}
-		if _, err := flow.PromoteReadyTasks(ctx, delivery.UserID, delivery.ProjectID, teamOutboxDestination, "outbox:"+delivery.EventID+":reconcile"); err != nil {
-			return fmt.Errorf("reconcile ready tasks: %w", err)
-		}
-	}
 
 	task, err := d.store.GetTeamTask(ctx, delivery.UserID, delivery.ProjectID, delivery.TaskID)
 	if errors.Is(err, store.ErrNotFound) {
