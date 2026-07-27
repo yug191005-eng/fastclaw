@@ -394,7 +394,7 @@ func TestTeamMutationProtectsActiveWorkflowTopology(t *testing.T) {
 		s.handleDeleteTeam(rr, teamHandlerRequest(http.MethodDelete, "/api/teams/"+created.ID, "", ident, created.ID))
 		return rr
 	}
-	if rr := deleteTeam(); rr.Code != http.StatusConflict {
+	if rr := deleteTeam(); rr.Code != http.StatusConflict || !bytes.Contains(rr.Body.Bytes(), []byte(`"projectId":"guard-project"`)) {
 		t.Fatalf("delete active Team status=%d body=%s", rr.Code, rr.Body.String())
 	}
 	if _, err := st.TransitionTeamProject(ctx, store.TeamProjectTransition{

@@ -42,9 +42,9 @@ These endpoints reject Agent API keys and read-only impersonation. They do not
 inherit the process-local Team Room's single-replica restriction because their
 coordination primitives are database CAS and Outbox leases.
 
-### Phase 2B: Team Room workflow UI (next)
+### Phase 2B: Team Room workflow UI (MVP complete)
 
-Implement a Project panel with:
+The Team Room now includes a responsive Project panel with:
 
 - Project mode, status, goal, acceptance contract, and version.
 - DAG nodes and dependency edges.
@@ -53,11 +53,12 @@ Implement a Project panel with:
 - Event timeline pagination.
 - Outbox pending/processing/failed views, dead-letter reason, and retry action.
 - Pause, resume, and cancel actions with visible CAS-conflict refresh behavior.
-- Team update/delete blockers that link to the active Project or Task.
+- Team delete blockers that link directly to the active Project.
 
 Exit gate: an owner can inspect and operate a workflow without using Agent tools
 or direct database access, and stale browser mutations cannot overwrite newer
-state.
+state. The MVP meets this gate through versioned mutations, conflict refresh,
+and owner-scoped delivery replay.
 
 ## Phase 3 — Reliability and production verification
 
@@ -74,6 +75,12 @@ Build a deterministic fake provider test that runs:
 7. Acceptance promotes downstream tasks.
 8. Manager observes completion and records the terminal Project decision.
 
+Implemented: `TestDurableTeamDAGRevisionPromotionCompletesEndToEnd` drives the
+real Manager/Leader/Worker Agent tool loops with a deterministic provider,
+LocalTransport, dispatcher, transactional Outbox, and DB-backed sessions. It
+asserts revision context continuity, downstream promotion, ordered events,
+Project completion, and a fully delivered Outbox.
+
 Cover DAG success, revision, blocked/interrupted work, cancellation, LOOP
 continue/stop, and max-iteration termination.
 
@@ -88,6 +95,12 @@ Add deterministic failpoints and restart from the same database at least at:
 - Leader acceptance, before synchronous DAG promotion.
 - Project resume, before synchronous reconciliation.
 - Lease expiry while a stale dispatcher is still running.
+
+Implemented first recovery slice: file-backed SQLite restart tests now cover a
+crash after claim and a crash after durable ready-task promotion but before
+Outbox Ack. Both assert lease reclaim, stale-owner fencing, terminal Ack, and a
+single idempotent `task_ready` event. Agent-invocation failpoints and the full
+organization-chain fake-provider E2E remain next.
 
 For every point, assert at-least-once delivery, fencing of stale owners, no
 invalid duplicate transition, and eventual convergence after restart.

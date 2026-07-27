@@ -2036,7 +2036,6 @@ export interface AgentTeam {
   leaderAgentId: string;
   managerAgentId: string;
   workerAgentIds: string[];
-  maxDelegations: number;
   leader: TeamAgent;
   manager: TeamAgent;
   workers: TeamAgent[];
@@ -2050,7 +2049,6 @@ export interface TeamWriteInput {
   managerAgentId: string;
   leaderAgentId: string;
   workerAgentIds: string[];
-  maxDelegations?: number;
 }
 
 export interface TeamRoomSnapshot {
@@ -2151,26 +2149,21 @@ function parseTeamRoomEvent(value: unknown): TeamRoomEvent {
 
 function normalizeAgentTeam(value: unknown): AgentTeam {
   if (!isRecord(value)) throw new Error("team response is invalid");
-  const manager = isRecord(value.manager) ? value.manager : value.leader;
+  const manager = value.manager;
   if (!isRecord(manager) || typeof manager.id !== "string" || typeof manager.name !== "string") {
     throw new Error("team response is missing its Manager");
   }
-  const leader = isRecord(value.leader) ? value.leader : manager;
+  const leader = value.leader;
   if (!isRecord(leader) || typeof leader.id !== "string" || typeof leader.name !== "string") {
     throw new Error("team response is missing its Leader");
   }
-  const managerAgentId = typeof value.managerAgentId === "string"
-    ? value.managerAgentId
-    : manager.id;
-  const leaderAgentId = typeof value.leaderAgentId === "string"
-    ? value.leaderAgentId
-    : typeof value.managerAgentId === "string"
-      ? value.managerAgentId
-      : leader.id;
+  if (typeof value.managerAgentId !== "string" || typeof value.leaderAgentId !== "string") {
+    throw new Error("team response is missing its topology");
+  }
   return {
     ...(value as unknown as AgentTeam),
-    managerAgentId,
-    leaderAgentId,
+    managerAgentId: value.managerAgentId,
+    leaderAgentId: value.leaderAgentId,
     manager: manager as unknown as TeamAgent,
     leader: leader as unknown as TeamAgent,
   };
@@ -2211,7 +2204,184 @@ export async function updateTeam(id: string, input: TeamWriteInput): Promise<Age
 
 export async function deleteTeam(id: string): Promise<void> {
   const res = await apiFetch(`/api/teams/${encodeURIComponent(id)}`, { method: "DELETE" });
-  if (!res.ok) throw new Error(await readError(res, "failed to delete team"));
+  if (!res.ok) throw await teamFlowApiError(res, "failed to delete team");
+}
+
+export interface TeamFlowProject {
+  id: string;
+  teamId: string;
+  requesterId?: string;
+  mode: "DAG" | "LOOP";
+  status: "draft" | "active" | "paused" | "blocked" | "completed" | "cancelled";
+  goal: string;
+  acceptanceCriteria?: string;
+  iterationTemplate?: string;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeamFlowTask {
+  id: string;
+  projectId: string;
+  assignedAgentId?: string;
+  status: "pending" | "ready" | "delegated" | "running" | "submitted" | "accepted" | "revision" | "blocked" | "interrupted";
+  specification: string;
+  result?: string;
+  blockedReason?: string;
+  revisionFeedback?: string;
+  attempt: number;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeamTaskDependency {
+  projectId: string;
+  taskId: string;
+  dependsOnTaskId: string;
+}
+
+export interface TeamLoopIteration {
+  projectId: string;
+  iteration: number;
+  maxIterations: number;
+  status: string;
+  decision?: "continue" | "stop";
+  summary?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeamFlowEvent {
+  id: string;
+  projectId: string;
+  taskId?: string;
+  eventType: string;
+  actorAgentId?: string;
+  payload: unknown;
+  idempotencyKey: string;
+  sequence: number;
+  createdAt: string;
+}
+
+export interface TeamOutboxDelivery {
+  eventId: string;
+  destination: string;
+  payload: unknown;
+  deliveryStatus: "pending" | "processing" | "delivered" | "failed";
+  retryCount: number;
+  availableAt: string;
+  lockedBy?: string;
+  lockedUntil?: string;
+  deliveredAt?: string;
+  lastError?: string;
+  createdAt: string;
+  teamId: string;
+  projectId: string;
+  taskId?: string;
+  eventType: string;
+  actorAgentId?: string;
+  idempotencyKey: string;
+  sequence: number;
+}
+
+export interface TeamFlowProjectDetail {
+  project: TeamFlowProject;
+  tasks: TeamFlowTask[];
+  dependencies: TeamTaskDependency[];
+  iterations: TeamLoopIteration[];
+}
+
+export class TeamFlowApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly projectId?: string;
+  readonly taskId?: string;
+
+  constructor(message: string, status: number, code?: string, projectId?: string, taskId?: string) {
+    super(message);
+    this.name = "TeamFlowApiError";
+    this.status = status;
+    this.code = code;
+    this.projectId = projectId;
+    this.taskId = taskId;
+  }
+}
+
+async function teamFlowApiError(res: Response, fallback: string): Promise<TeamFlowApiError> {
+  try {
+    const body: unknown = await res.json();
+    if (isRecord(body)) {
+      return new TeamFlowApiError(
+        typeof body.error === "string" ? body.error : `${fallback} (HTTP ${res.status})`,
+        res.status,
+        typeof body.code === "string" ? body.code : undefined,
+        typeof body.projectId === "string" ? body.projectId : undefined,
+        typeof body.taskId === "string" ? body.taskId : undefined,
+      );
+    }
+  } catch {}
+  return new TeamFlowApiError(`${fallback} (HTTP ${res.status})`, res.status);
+}
+
+export async function listTeamProjects(teamId: string): Promise<TeamFlowProject[]> {
+  const res = await apiFetch(`/api/teams/${encodeURIComponent(teamId)}/projects`);
+  if (!res.ok) throw await teamFlowApiError(res, "failed to list Team projects");
+  const data = await res.json();
+  return Array.isArray(data?.projects) ? data.projects : [];
+}
+
+export async function getTeamProject(teamId: string, projectId: string): Promise<TeamFlowProjectDetail> {
+  const res = await apiFetch(`/api/teams/${encodeURIComponent(teamId)}/projects/${encodeURIComponent(projectId)}`);
+  if (!res.ok) throw await teamFlowApiError(res, "failed to load Team project");
+  return res.json();
+}
+
+export async function listTeamProjectEvents(teamId: string, projectId: string, afterSequence = 0): Promise<TeamFlowEvent[]> {
+  const query = new URLSearchParams({ afterSequence: String(afterSequence) });
+  const res = await apiFetch(`/api/teams/${encodeURIComponent(teamId)}/projects/${encodeURIComponent(projectId)}/events?${query}`);
+  if (!res.ok) throw await teamFlowApiError(res, "failed to load Team project events");
+  const data = await res.json();
+  return Array.isArray(data?.events) ? data.events : [];
+}
+
+export async function transitionTeamProject(
+  teamId: string,
+  projectId: string,
+  targetStatus: "paused" | "active" | "cancelled",
+  expectedVersion: number,
+): Promise<{ project: TeamFlowProject; promotedTasks: TeamFlowTask[]; reconciliationQueued: boolean }> {
+  const res = await apiFetch(`/api/teams/${encodeURIComponent(teamId)}/projects/${encodeURIComponent(projectId)}/transition`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ targetStatus, expectedVersion }),
+  });
+  if (!res.ok) throw await teamFlowApiError(res, "failed to transition Team project");
+  return res.json();
+}
+
+export async function listTeamOutbox(
+  teamId: string,
+  options: { status?: TeamOutboxDelivery["deliveryStatus"]; limit?: number } = {},
+): Promise<TeamOutboxDelivery[]> {
+  const query = new URLSearchParams();
+  if (options.status) query.set("status", options.status);
+  if (options.limit) query.set("limit", String(options.limit));
+  const suffix = query.size > 0 ? `?${query}` : "";
+  const res = await apiFetch(`/api/teams/${encodeURIComponent(teamId)}/outbox${suffix}`);
+  if (!res.ok) throw await teamFlowApiError(res, "failed to load Team outbox");
+  const data = await res.json();
+  return Array.isArray(data?.deliveries) ? data.deliveries : [];
+}
+
+export async function retryTeamOutbox(teamId: string, eventId: string, destination = "local"): Promise<void> {
+  const res = await apiFetch(`/api/teams/${encodeURIComponent(teamId)}/outbox/${encodeURIComponent(eventId)}/retry`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ destination }),
+  });
+  if (!res.ok) throw await teamFlowApiError(res, "failed to retry Team delivery");
 }
 
 export async function getTeamRoom(id: string): Promise<TeamRoomSnapshot> {

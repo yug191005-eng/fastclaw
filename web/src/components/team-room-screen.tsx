@@ -2,11 +2,13 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { Bot, ChevronLeft, Circle, Loader2, Send, Square, User, Users } from "lucide-react";
+import { Bot, ChevronLeft, Circle, GitBranch, Loader2, Send, Square, User, Users } from "lucide-react";
 import { ChatMarkdown } from "@/components/chat-markdown";
+import { TeamProjectPanel } from "@/components/team-project-panel";
 import { usePageHeader } from "@/components/sidebar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import {
   getTeamRoom,
@@ -81,6 +83,7 @@ export function TeamRoomScreen() {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState("");
   const [announcement, setAnnouncement] = useState("");
+  const [workflowOpen, setWorkflowOpen] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -241,31 +244,50 @@ export function TeamRoomScreen() {
           <Badge className="gap-1"><Bot className="h-3 w-3" />Manager · {team.manager.name}</Badge>
           <Badge variant="secondary" className="gap-1"><Bot className="h-3 w-3" />Team Leader · {team.leader.name}</Badge>
           {team.workers.map((worker) => <Badge key={worker.id} variant="secondary" className="gap-1"><Users className="h-3 w-3" />{worker.name}</Badge>)}
-          <span className="ml-auto text-xs text-muted-foreground">Max {team.maxDelegations} delegations per turn</span>
+          <Button size="sm" variant="outline" className="ml-auto xl:hidden" onClick={() => setWorkflowOpen(true)}><GitBranch className="mr-1 h-3.5 w-3.5" />Workflow</Button>
+          <span className="ml-auto hidden text-xs text-muted-foreground xl:inline">AgentTeams delegation boundary enforced</span>
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
-        <div className="mx-auto max-w-4xl space-y-4">
-          {items.length === 0 && <div className="rounded-xl border border-dashed p-10 text-center"><NetworkIntro team={team} /></div>}
-          {items.map((item) => <RoomBubble key={item.id} item={item} />)}
-          <div>
-            {running && <div className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" />Team is collaborating…</div>}
+      <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5">
+            <div className="mx-auto max-w-4xl space-y-4">
+              {items.length === 0 && <div className="rounded-xl border border-dashed p-10 text-center"><NetworkIntro team={team} /></div>}
+              {items.map((item) => <RoomBubble key={item.id} item={item} />)}
+              <div>
+                {running && <div className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="h-3.5 w-3.5 animate-spin" />Team is collaborating…</div>}
+              </div>
+              <div ref={endRef} />
+            </div>
           </div>
-          <div ref={endRef} />
+
+          <div className="border-t bg-background/95 p-4 backdrop-blur">
+            <div className="mx-auto max-w-4xl">
+              {error && <p className="mb-2 text-xs text-destructive" role="alert">{error}</p>}
+              <div className="flex items-end gap-2 rounded-xl border bg-card p-2 shadow-sm">
+                <Textarea ref={inputRef} aria-label="Message Team Manager" value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={(event) => { if (event.nativeEvent.isComposing) return; if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); } }} placeholder={`Send an outcome to Manager ${team.manager.name}…`} className="max-h-40 min-h-11 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0" disabled={running} />
+                {running ? <Button size="icon" variant="outline" aria-label="Stop team run" onClick={stop}><Square className="h-4 w-4" /></Button> : <Button size="icon" aria-label="Send to Manager" disabled={!message.trim()} onClick={() => void send()}><Send className="h-4 w-4" /></Button>}
+              </div>
+              <p className="mt-2 text-center text-xs text-muted-foreground">The global Manager delegates to this Team Leader; the Leader delegates only to this Team&apos;s Workers.</p>
+            </div>
+          </div>
         </div>
+
+        <aside className="hidden w-[400px] shrink-0 border-l xl:block">
+          <TeamProjectPanel team={team} />
+        </aside>
       </div>
 
-      <div className="border-t bg-background/95 p-4 backdrop-blur">
-        <div className="mx-auto max-w-4xl">
-          {error && <p className="mb-2 text-xs text-destructive" role="alert">{error}</p>}
-          <div className="flex items-end gap-2 rounded-xl border bg-card p-2 shadow-sm">
-            <Textarea ref={inputRef} aria-label="Message Team Manager" value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={(event) => { if (event.nativeEvent.isComposing) return; if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); } }} placeholder={`Send an outcome to Manager ${team.manager.name}…`} className="max-h-40 min-h-11 resize-none border-0 bg-transparent shadow-none focus-visible:ring-0" disabled={running} />
-            {running ? <Button size="icon" variant="outline" aria-label="Stop team run" onClick={stop}><Square className="h-4 w-4" /></Button> : <Button size="icon" aria-label="Send to Manager" disabled={!message.trim()} onClick={() => void send()}><Send className="h-4 w-4" /></Button>}
-          </div>
-          <p className="mt-2 text-center text-xs text-muted-foreground">Manager delegates only to the Team Leader; the Leader delegates only to this Team&apos;s Workers.</p>
-        </div>
-      </div>
+      <Sheet open={workflowOpen} onOpenChange={setWorkflowOpen}>
+        <SheetContent side="right" className="w-[92vw] gap-0 p-0 sm:max-w-md">
+          <SheetHeader className="sr-only">
+            <SheetTitle>Team workflow</SheetTitle>
+            <SheetDescription>Durable Project, Task, event, and delivery state.</SheetDescription>
+          </SheetHeader>
+          <TeamProjectPanel team={team} />
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

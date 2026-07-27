@@ -8,6 +8,7 @@ import {
   deleteTeam,
   getAgents,
   listTeams,
+  TeamFlowApiError,
   type AgentDetail,
   type AgentTeam,
 } from "@/lib/api";
@@ -34,6 +35,7 @@ export default function TeamsPage() {
   const [workerIds, setWorkerIds] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [blockedProject, setBlockedProject] = useState<{ teamId: string; projectId: string } | null>(null);
 
   const refresh = async () => {
     setLoading(true);
@@ -50,20 +52,29 @@ export default function TeamsPage() {
 
   useEffect(() => { void refresh(); }, []);
 
+  const globalManagerId = teams[0]?.managerAgentId || "";
+  const occupiedAgentIds = useMemo(() => new Set(
+    teams.flatMap((team) => [team.leaderAgentId, ...team.workerAgentIds]),
+  ), [teams]);
+  const availableAgents = useMemo(
+    () => agents.filter((agent) => !occupiedAgentIds.has(agent.id) || agent.id === leaderId || workerIds.includes(agent.id)),
+    [agents, occupiedAgentIds, leaderId, workerIds],
+  );
   const eligibleWorkers = useMemo(
-    () => agents.filter((agent) => agent.id !== managerId && agent.id !== leaderId),
-    [agents, managerId, leaderId],
+    () => availableAgents.filter((agent) => agent.id !== managerId && agent.id !== leaderId),
+    [availableAgents, managerId, leaderId],
   );
 
   const openCreate = () => {
-    const first = agents[0]?.id || "";
-    const second = agents.find((agent) => agent.id !== first)?.id || "";
+    const first = globalManagerId || agents.find((agent) => !occupiedAgentIds.has(agent.id))?.id || "";
+    const second = agents.find((agent) => agent.id !== first && !occupiedAgentIds.has(agent.id))?.id || "";
     setName("");
     setDescription("");
     setManagerId(first);
     setLeaderId(second);
     setWorkerIds([]);
     setError("");
+    setBlockedProject(null);
     setDialogOpen(true);
   };
 
@@ -90,11 +101,15 @@ export default function TeamsPage() {
 
   const remove = async (team: AgentTeam) => {
     if (!window.confirm(`Delete team “${team.name}”? Agent configurations and chats are kept.`)) return;
+    setBlockedProject(null);
     try {
       await deleteTeam(team.id);
       setTeams((current) => current.filter((row) => row.id !== team.id));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete team");
+      if (err instanceof TeamFlowApiError && err.code === "team_flow_active" && err.projectId) {
+        setBlockedProject({ teamId: team.id, projectId: err.projectId });
+      }
     }
   };
 
@@ -104,7 +119,7 @@ export default function TeamsPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Agent Teams</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Organize existing FastClaw Agents as Manager → Team Leader → Workers.
+            One global Manager coordinates multiple Teams; every Team has one Leader and exclusive Workers.
           </p>
         </div>
         <Button onClick={openCreate} disabled={agents.length < 3}>
@@ -112,7 +127,7 @@ export default function TeamsPage() {
         </Button>
       </div>
 
-      {error && <div className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive" role="alert">{error}</div>}
+      {error && <div className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive" role="alert"><span className="min-w-0 flex-1">{error}</span>{blockedProject && <Button size="sm" variant="outline" onClick={() => router.push(`/teams/${blockedProject.teamId}/room/?project=${encodeURIComponent(blockedProject.projectId)}`)}>Open active Project</Button>}</div>}
 
       {loading ? (
         <div className="flex h-48 items-center justify-center" role="status" aria-label="Loading Agent Teams">
@@ -124,7 +139,7 @@ export default function TeamsPage() {
             <div className="mb-4 rounded-full bg-primary/10 p-4"><Network className="h-8 w-8 text-primary" /></div>
             <h2 className="text-lg font-medium">Build your first Agent Team</h2>
             <p className="mt-2 max-w-lg text-sm text-muted-foreground">
-              The Manager owns the user outcome, the Team Leader plans and reviews team work, and Workers execute specialized tasks.
+              The global Manager owns the user outcome. Each Team Leader plans and reviews its Team&apos;s work, while Workers execute specialized tasks.
             </p>
             {agents.length < 3 ? (
               <Button className="mt-5" variant="outline" onClick={() => router.push("/agents/")}>
@@ -168,23 +183,29 @@ export default function TeamsPage() {
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Create Agent Team</DialogTitle>
-            <DialogDescription>Members must be Agents you own. Manager delegates only to the Team Leader; the Leader delegates only to Workers.</DialogDescription>
+            <DialogDescription>Every Team has one Leader and exclusive Workers. All Teams share the same global Manager.</DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-2">
             <div className="space-y-2"><Label htmlFor="team-name">Name</Label><Input id="team-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="Product delivery" maxLength={80} /></div>
             <div className="space-y-2"><Label htmlFor="team-description">Description</Label><Textarea id="team-description" value={description} onChange={(event) => setDescription(event.target.value)} placeholder="What this team is responsible for" /></div>
             <div className="space-y-2">
               <Label htmlFor="team-manager">Manager</Label>
-              <select id="team-manager" className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm" value={managerId} onChange={(event) => { const id = event.target.value; setManagerId(id); if (id === leaderId) setLeaderId(""); setWorkerIds((ids) => ids.filter((workerId) => workerId !== id)); }}>
+              <select id="team-manager" disabled={Boolean(globalManagerId)} className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm disabled:opacity-70" value={managerId} onChange={(event) => {
+                const id = event.target.value;
+                setManagerId(id);
+                if (id === leaderId) setLeaderId("");
+                setWorkerIds((ids) => ids.filter((workerId) => workerId !== id));
+              }}>
                 <option value="">Select Manager</option>
                 {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
               </select>
+              {globalManagerId && <p className="text-xs text-muted-foreground">The global Manager is fixed after the first Team is created.</p>}
             </div>
             <div className="space-y-2">
               <Label htmlFor="team-leader">Team Leader</Label>
               <select id="team-leader" className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm" value={leaderId} onChange={(event) => { setLeaderId(event.target.value); setWorkerIds((ids) => ids.filter((id) => id !== event.target.value)); }}>
                 <option value="">Select Team Leader</option>
-                {agents.filter((agent) => agent.id !== managerId).map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+                {availableAgents.filter((agent) => agent.id !== managerId).map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
               </select>
             </div>
             <fieldset className="space-y-2">
@@ -196,7 +217,7 @@ export default function TeamsPage() {
                   return <label key={agent.id} className={`flex items-center gap-3 rounded px-2 py-2 ${disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer hover:bg-muted"}`}><input type="checkbox" checked={checked} disabled={disabled} onChange={() => setWorkerIds((ids) => checked ? ids.filter((id) => id !== agent.id) : ids.length < maxWorkers ? [...ids, agent.id] : ids)} /><span className="text-sm">{agent.name}</span></label>;
                 })}
               </div>
-              <p className="text-xs text-muted-foreground">Select 1–8 Workers. Workers cannot recursively delegate.</p>
+              <p className="text-xs text-muted-foreground">Select 1–8 Workers. Team members cannot belong to another Team.</p>
             </fieldset>
           </div>
           {error && <p className="text-sm text-destructive" role="alert">{error}</p>}

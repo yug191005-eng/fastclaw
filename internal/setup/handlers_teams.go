@@ -195,7 +195,7 @@ func (s *Server) handleUpdateTeam(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.validateTeamFlowMutation(r.Context(), uid, id, oldTeam, &team); err != nil {
-		jsonResponse(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "team_flow_active"})
+		writeTeamFlowMutationError(w, err)
 		return
 	}
 	teams[id] = team
@@ -232,7 +232,7 @@ func (s *Server) handleDeleteTeam(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.releaseTeamRun(uid, id)
 	if err := s.validateTeamFlowMutation(r.Context(), uid, id, oldTeam, nil); err != nil {
-		jsonResponse(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "team_flow_active"})
+		writeTeamFlowMutationError(w, err)
 		return
 	}
 	delete(teams, id)
@@ -508,6 +508,26 @@ func lightweightTeamsAvailable() bool {
 	return err == nil && replicas == 1
 }
 
+type teamFlowMutationError struct {
+	message   string
+	projectID string
+	taskID    string
+}
+
+func (e *teamFlowMutationError) Error() string { return e.message }
+
+func writeTeamFlowMutationError(w http.ResponseWriter, err error) {
+	body := map[string]any{"error": err.Error(), "code": "team_flow_active"}
+	var conflict *teamFlowMutationError
+	if errors.As(err, &conflict) {
+		body["projectId"] = conflict.projectID
+		if conflict.taskID != "" {
+			body["taskId"] = conflict.taskID
+		}
+	}
+	jsonResponse(w, http.StatusConflict, body)
+}
+
 // validateTeamFlowMutation prevents configuration changes from orphaning
 // durable workflow state or making pending Outbox deliveries permanently
 // unroutable. A nil replacement means the Team is being deleted.
@@ -536,10 +556,16 @@ func (s *Server) validateTeamFlowMutation(ctx context.Context, userID, teamID st
 			continue
 		}
 		if replacement == nil {
-			return fmt.Errorf("Team %q cannot be deleted while project %q is %s; complete or cancel it first", teamID, project.ID, project.Status)
+			return &teamFlowMutationError{
+				message:   fmt.Sprintf("Team %q cannot be deleted while project %q is %s; complete or cancel it first", teamID, project.ID, project.Status),
+				projectID: project.ID,
+			}
 		}
 		if current.ManagerID() != replacement.ManagerID() || current.LeaderID() != replacement.LeaderID() {
-			return fmt.Errorf("Team coordinators cannot change while project %q is %s", project.ID, project.Status)
+			return &teamFlowMutationError{
+				message:   fmt.Sprintf("Team coordinators cannot change while project %q is %s", project.ID, project.Status),
+				projectID: project.ID,
+			}
 		}
 		if len(removedWorkers) == 0 {
 			continue
@@ -553,7 +579,11 @@ func (s *Server) validateTeamFlowMutation(ctx context.Context, userID, teamID st
 				continue
 			}
 			if _, removed := removedWorkers[task.AssignedAgentID]; removed {
-				return fmt.Errorf("Worker %q cannot be removed while assigned to non-terminal task %q in project %q", task.AssignedAgentID, task.ID, project.ID)
+				return &teamFlowMutationError{
+					message:   fmt.Sprintf("Worker %q cannot be removed while assigned to non-terminal task %q in project %q", task.AssignedAgentID, task.ID, project.ID),
+					projectID: project.ID,
+					taskID:    task.ID,
+				}
 			}
 		}
 	}
